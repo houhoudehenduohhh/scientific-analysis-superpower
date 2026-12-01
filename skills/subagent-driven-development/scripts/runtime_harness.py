@@ -631,11 +631,51 @@ def verify_review(record):
     verify_file(record["report"])
 
 
-def verify_attempt_inputs(facts):
+def verify_completed_code(binding, root, commit):
+    path = Path(binding["path"])
+    if path.is_file() and path.resolve() == path and digest_file(path) == binding["sha256"]:
+        return
+    if not path.is_relative_to(root):
+        verify_file(binding)
+        return
+
+    relative = path.relative_to(root)
+    require(".." not in relative.parts, f"invalid historical Git code path: {path}")
+    # Explicit code_inputs IDs have no Git prefix. Resolve the recorded path
+    # against the audited tree to establish that this was a tracked regular file.
+    tree = git(root, "ls-tree", "--full-tree", commit, "--", f":(literal){relative.as_posix()}")
+    entry = re.fullmatch(r"(?:100644|100755) blob ([0-9a-f]+)\t.+", tree)
+    if not entry:
+        verify_file(binding)
+        return
+
+    from sdd_unit_git import GIT_LOCAL_ENV
+
+    env = {key: value for key, value in os.environ.items() if key.upper() not in GIT_LOCAL_ENV}
+    blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", entry[1]],
+                          capture_output=True, env=env)
+    # A Windows checkout may record CRLF bytes for an LF Git blob.
+    content = blob.stdout
+    crlf = content.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    require(blob.returncode == 0 and any(hashlib.sha256(data).hexdigest() == binding["sha256"]
+                                        for data in (content, crlf)),
+            f"historical Git code fingerprint changed at {commit}: {relative}")
+
+
+def verify_attempt_inputs(facts, *, completed_code=None):
     if facts["config"]:
         verify_file(facts["config"])
-    for binding in [facts["executable"], *facts["code_files"].values(), *facts["inputs"].values()]:
+    for binding in [facts["executable"], *facts["inputs"].values()]:
         verify_file(binding)
+    for name, binding in facts["code_files"].items():
+        if completed_code:
+            root, commit = completed_code
+            if name.startswith("git:"):
+                require(Path(binding["path"]) == root / name.removeprefix("git:"),
+                        "historical Git code path binding mismatch")
+            verify_completed_code(binding, root, commit)
+        else:
+            verify_file(binding)
 
 
 def verify_audit(audit):
@@ -1324,13 +1364,18 @@ class Runtime:
         return {name: self.effective_output((facts["step_id"], facts["step_run_hash"], name), candidate)
                 for name, candidate in facts["outputs"].items()}
 
+    def verify_attempt_inputs(self, facts):
+        completed_code = ((self.root, self.contract["code_commit"])
+                          if "batch_completed_at" in self.data else None)
+        verify_attempt_inputs(facts, completed_code=completed_code)
+
     def passed_step(self, name):
         attempts = self.data["steps"][name]
         require(name not in self.data["reopen"] and attempts and attempts[-1].get("review", {}).get("verdict") == "PASS",
                 f"dependency {name} has no passing Runtime Task Review")
         attempt = attempts[-1]
         facts = self.check_attempt(attempt)
-        verify_attempt_inputs(facts)
+        self.verify_attempt_inputs(facts)
         verify_review(attempt["review"])
         return facts
 
@@ -1623,7 +1668,7 @@ class Runtime:
                 for attempt in attempts:
                     facts = self.check_attempt(attempt, historical=attempt is not attempts[-1])
                     verify_review(attempt["review"])
-                    verify_attempt_inputs(facts)
+                    self.verify_attempt_inputs(facts)
                 scope["steps"][step] = attempts
         scope_hash = digest_value(scope)
         scope["scope_hash"] = scope_hash
