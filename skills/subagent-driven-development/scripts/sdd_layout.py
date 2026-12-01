@@ -221,9 +221,8 @@ def batch_plan(content):
     return {"nodes": nodes, "steps": steps, "batches": {key: batches[key] for key in batch_order}}
 
 
-def verify_graph(content, tasks):
+def verify_graph(content, tasks, layout):
     steps = unique(table(content, "## Runtime 执行图", STEPS_HEADER), "Runtime step ID")
-    layout = batch_plan(content)
     if layout is None:
         nodes = unique(table(content, "## 阶段性验收节点", NODES_HEADER), "Runtime node ID")
     else:
@@ -280,12 +279,6 @@ def proposal_layout(plan_path, *, validate_task=None, task_ids=None):
         path = relative(raw_path.strip("\x60"), "main entry path")
         require(status != "无" and (status == "既有" or in_build(path)),
                 f"new or migrated main entry path must be inside scripts/build/: {raw_path}")
-        if status == "既有":
-            existing = unit.joinpath(*path.parts)
-            require(unit_git.inside(existing, unit, "existing main entry", unit_paths=True) == existing
-                    and existing.is_file(),
-                    f"existing main entry must be a regular file without aliases: {path}")
-            unit_git.reject_hardlink(existing)
         require(path.as_posix() not in entries[task_id] and "无" not in entries[task_id],
                 f"duplicate main entry declaration for {task_id}: {path}")
         entries[task_id][path.as_posix()] = status
@@ -293,14 +286,35 @@ def proposal_layout(plan_path, *, validate_task=None, task_ids=None):
         require(paths, f"missing main entry declaration for {task_id}")
         paths.pop("无", None)
         no_path_collisions(list(paths), "main entry path")
+    layout = batch_plan(content)
+    scopes = (scope["tasks"] for scope in layout["batches"].values()) if layout else (tasks.keys(),)
+    earlier_creations = set()
     declarations = {}
-    for paths in entries.values():
-        for path, status in paths.items():
-            require(declarations.setdefault(path, status) == status, f"conflicting main entry change for {path}")
+    for scope in scopes:
+        scoped_entries = {}
+        for task_id in sorted(scope):
+            for path, status in entries[task_id].items():
+                require(scoped_entries.setdefault(path, status) == status,
+                        f"conflicting main entry change for {path} within the same Building scope")
+        for path, status in scoped_entries.items():
+            if status == "既有":
+                existing = unit / path
+                # A later scope can refer to an entry the earlier scope has yet to create.
+                # The Building gate still verifies the active scope against its Git tree.
+                require(unit_git.inside(existing, unit, "existing main entry", unit_paths=True) == existing
+                        and (existing.is_file() or (path in earlier_creations and not existing.exists())),
+                        f"existing main entry must be a regular file without aliases: {path}")
+                if existing.is_file():
+                    unit_git.reject_hardlink(existing)
+        earlier_creations.update(path for path, status in scoped_entries.items() if status in {"新增", "迁移"})
+        declarations.update(scoped_entries)
     no_path_collisions(list(declarations), "main entry path")
     if task_ids is not None:
         require(set(task_ids) <= tasks.keys(), "Building scope contains an unknown task")
-        declarations = {path: status for task_id in task_ids for path, status in entries[task_id].items()}
+        declarations = {}
+        for task_id in task_ids:
+            for path, status in entries[task_id].items():
+                require(declarations.setdefault(path, status) == status, f"conflicting main entry change for {path}")
 
     outputs = _logical_results(content)
 
@@ -333,7 +347,7 @@ def proposal_layout(plan_path, *, validate_task=None, task_ids=None):
     require(referenced_paths == set(indexed_directory.rglob("task-*.md")),
             "all Task MD files under specs/tasks must be indexed exactly once")
     graph_order({task: {"needs": sorted(spec["needs"])} for task, spec in expected.items()}, "task")
-    verify_graph(content, tasks)
+    verify_graph(content, tasks, layout)
     return expected, declarations
 
 

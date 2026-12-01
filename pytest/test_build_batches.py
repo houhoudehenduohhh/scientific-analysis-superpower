@@ -17,14 +17,16 @@ def now():
 
 
 class BatchedScenario(Scenario):
-    def __init__(self, root):
+    def __init__(self, root, *, shared_entry=False):
+        self.shared_entry = shared_entry
         self.root = self.unit = root
         self.state = state_path(root)
         self.plan, first = write_proposal(root)
         self.tasks = {"T01": first}
         self.tasks["T02"] = self.file(
             "specs/tasks/task-02/task-02.md",
-            first.read_text(encoding="utf-8").replace("T01", "T02").replace("main.py", "next.py"),
+            first.read_text(encoding="utf-8").replace("T01", "T02").replace(
+                "main.py", "main.py" if shared_entry else "next.py"),
         )
         replace(first, "approval_status: pending", "approval_status: approved")
         replace(self.plan, "decision: pending", "decision: approved")
@@ -32,7 +34,8 @@ class BatchedScenario(Scenario):
             "\n| O04 | First review | results/data/second.csv | Data | Runtime | T01-AC01 |"
             "\n| O05 | Later batch | results/data/third.csv | Data | Runtime | T02-AC01 |"
         ))
-        replace(self.plan, ENTRY, ENTRY + "\n| T02 | scripts/build/next.py | 新增 |")
+        second_entry = "main.py | 既有" if shared_entry else "next.py | 新增"
+        replace(self.plan, ENTRY, ENTRY + f"\n| T02 | scripts/build/{second_entry} |")
         replace(self.plan, "| Count | 无 | T01-AC01 |",
                 "| Count | 无 | T01-AC01 |\n"
                 "| T02 | [Task MD](tasks/task-02/task-02.md) | Count | T01 | T02-AC01 |")
@@ -67,9 +70,10 @@ class BatchedScenario(Scenario):
         spec = self.tasks[task_id]
         self.cli("register-task", task_id, "--action", "resume_or_redispatch_implementer", "--evidence", spec)
         base = git(self.root, "rev-parse", "HEAD").stdout.strip()
-        script = self.file("scripts/build/" + ("main.py" if batch == "B01" else "next.py"),
+        script = self.file("scripts/build/" + ("main.py" if batch == "B01" or self.shared_entry else "next.py"),
                            "import pathlib, sys\nsource, target = map(pathlib.Path, sys.argv[1:])\n"
-                           "target.write_text(source.read_text() + '!')\n")
+                           "target.write_text(source.read_text() + '!')\n"
+                           f"# Building batch {batch}\n")
         git(self.root, "add", script)
         git(self.root, "commit", "--quiet", "-m", f"build {batch}")
         head = git(self.root, "rev-parse", "HEAD").stdout.strip()
@@ -101,6 +105,10 @@ class BatchedScenario(Scenario):
                 "command": [sys.executable, script.relative_to(self.root).as_posix(), source,
                             "{output:" + paths[i-1] + "}"],
             }
+            if self.shared_entry:
+                step = self.contract["steps"][f"R{i:02d}"]
+                step["code_inputs"] = {"runner": {"path": str(script), "sha256": fingerprint(script)}}
+                step["command"][1] = "{code:runner}"
         report = (TEMPLATES / "building-audit-report.md").read_text(encoding="utf-8")
         report = report.replace("<当前审计 ID>", "building-" + batch).replace(
             "assessment: PASS | PASS_WITH_NOTES | CHANGES_REQUIRED | BLOCKED", "assessment: PASS")
@@ -210,8 +218,31 @@ class BatchedScenario(Scenario):
         }), denied=denied)
 
 
-def test_two_batches_use_separate_gates_and_finalize_all_accepted_results(tmp_path):
-    case = BatchedScenario(tmp_path)
+def test_historical_code_rejects_mismatched_and_untracked_evidence(tmp_path, monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "skills/subagent-driven-development/scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    from runtime_harness import verify_completed_code
+
+    git(tmp_path, "init", "--quiet")
+    script = tmp_path / "runner.py"
+    script.write_bytes(b"old\n")
+    old = {"path": str(script), "sha256": fingerprint(script)}
+    git(tmp_path, "add", script)
+    git(tmp_path, "commit", "--quiet", "-m", "tracked runner")
+    commit = git(tmp_path, "rev-parse", "HEAD").stdout.strip()
+    script.write_bytes(b"new\n")
+    verify_completed_code(old, tmp_path, commit)
+    with pytest.raises(SystemExit, match="historical Git code fingerprint changed"):
+        verify_completed_code({**old, "sha256": "0" * 64}, tmp_path, commit)
+    untracked = tmp_path / "external.py"
+    untracked.write_bytes(b"new\n")
+    with pytest.raises(SystemExit, match="fingerprint changed"):
+        verify_completed_code({**old, "path": str(untracked)}, tmp_path, commit)
+
+
+@pytest.mark.parametrize("shared_entry", [False, True], ids=["separate-entries", "explicit-shared-entry"])
+def test_two_batches_use_separate_gates_and_finalize_all_accepted_results(tmp_path, shared_entry):
+    case = BatchedScenario(tmp_path, shared_entry=shared_entry)
     premature = case.approval("B02", "T02")
     case.cli("init", "--build-plan", case.plan, "--evidence", premature, denied="eligible batch_id B01")
     case.cli("init", "--build-plan", case.plan, "--evidence", case.approval("B01", "T01", "T02"),
@@ -243,6 +274,11 @@ def test_two_batches_use_separate_gates_and_finalize_all_accepted_results(tmp_pa
     case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", case.approval("B02", "T02"),
              denied="completed Building batch plan rows changed")
     replace(case.plan, "| N01 | Changed |", "| N01 | Count |")
+    if shared_entry:
+        replace(case.plan, ENTRY, ENTRY.replace("新增", "既有"))
+        case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", case.approval("B02", "T02"),
+                 denied="completed Building batch plan rows changed")
+        replace(case.plan, ENTRY.replace("新增", "既有"), ENTRY)
     case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", case.approval("B02", "T02"))
     git(tmp_path, "add", "specs")
     git(tmp_path, "commit", "--quiet", "-m", "approve later task")
