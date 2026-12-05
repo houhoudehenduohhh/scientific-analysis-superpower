@@ -10,7 +10,7 @@ description: Route one scientific-analysis functional unit through Proposal, Bui
 ## 每次启动先定位状态
 
 1. 确定本次**一个最小功能单元**及用户当前目标。若路径未确定且无法从上下文得出，只询问必要的路径或范围。
-2. 按用户目标和现有绑定定位本次 Proposal。前轮完成后开展独立补充研究时，走新一轮 Proposal。恢复或返工时，沿用所选计划绑定的工作区。若有多轮且无法判断要继续哪一轮，只确认轮次。读取该轮 Build Plan、拟执行 Task MD 的批准身份及 Runtime 步骤／验收节点图；Git 代码提交和 SDD 账本；最新 Building Audit 的版本与用户裁决；当前授权范围、各节点的运行记录、`run_hash`、审计版本与用户裁决；最终 `chain_hash` 和全链条审计状态。只读取判断当前阶段所需的文件，不把历史报告的批准沿用到新版本。
+2. 按用户目标和现有绑定定位本次 Proposal。前轮完成后开展独立补充研究时，走新一轮 Proposal。恢复或返工时，沿用所选计划绑定的工作区。若有多轮且无法判断要继续哪一轮，只确认轮次。读取该轮 Build Plan、拟执行 Task MD 的批准身份及 Runtime 步骤／验收节点图；Git 代码提交和 SDD 账本；最新 Building Audit 的版本与用户裁决；当前授权范围、各节点的运行记录、`run_hash`、审计版本与用户裁决。只读取判断当前阶段所需的文件，不把历史报告的批准沿用到新版本。
 3. 先检查最早未通过的门禁，再按下表选择**唯一当前阶段**。若记录冲突或缺失，停在该门禁补证据；用户说“继续”“运行”，或在一条消息里同时要求计划和执行，都不能代替门禁批准。
 4. 完成当前阶段后，报告本阶段产物、版本、门禁状态和**建议下一步调用的模块**。到达用户门禁时必须停止，不能在同一轮自行批准并越级。
 
@@ -20,7 +20,7 @@ Building 只能通过 SDD 入口完成。任何代码改动、编译检查或单
 
 SDD 状态由 [Harness](references/sdd-harness.md) 管理。协调者必须在每个任务和每轮修复前后使用 `sdd-harness.py` 检查合法状态转移。提示词不能单独改变阶段状态。
 
-到达 Runtime 交接后，按[运行规则](references/runtime-stage.md)调用同一个 Harness 的 Runtime 命令，从已接受的 Building Audit 和单独的运行授权开始；节点审计、最终审计和交付也由该入口推进。
+到达 Runtime 交接后，按[运行规则](references/runtime-stage.md)调用同一个 Harness 的 Runtime 命令，从已接受的 Building Audit 和单独的运行授权开始；节点审计和交付也由该入口推进。
 
 状态必须显式记录。实现 Agent 中断、失败或返回非 DONE 时为 `building_incomplete`，禁止 Reviewer 完成判断、Final Review、Building Audit 和 Runtime。Task Reviewer 缺失时任务不能完成，Final Review 缺失时不能生成正式 Building Audit。最终回复必须列出当前状态、账本、任务 ID、提交范围、Task Review、Final Review 和 Building Audit 证据状态。
 
@@ -33,25 +33,22 @@ Task Review 返回 `CHANGES_REQUIRED` 或存在 Critical/Important finding 时�
 | 首次规划、规格缺失、补充分析或需实质修订科学方案/数据资格 | **Proposal** → [阶段规则](references/proposal-stage.md)；使用 [Build Plan](templates/build-plan.md) 和 [Task Spec](templates/task-spec.md) 模板，并通过 Harness 格式校验 | 本轮 `specs/proposal-<序号>-<主题>/` 内的 Build Plan 和 Task MD；**停在 Spec Gate**，等用户批准当前 Build Plan 和 Task MD。 |
 | 当前规格已产出，但本轮版本尚无用户批准 | **Spec Gate 等待** → 只呈现本轮规格、未决事项与所需裁决；若用户提出修改则返回 Proposal | 不重新生成或执行 Build；建议用户审阅、批准或提出修订。 |
 | 当前总览与拟执行任务已获批准；计划任务未完成，或审计要求修改代码 | **Building** → [科研边界](references/build-stage.md) → [subagent-driven-development](skills/subagent-driven-development/SKILL.md)；其中按任务调用 TDD、实现 Agent、独立 Task Reviewer 与修复复审 | 代码、测试、提交及任务审查证据。SDD 任务全完后按其流程衔接整体 Review；遇方案/计划实质变更或五轮后仍有实质缺陷则停下交用户裁决。 |
-| 任务均完成，但当前提交尚无 Building Audit；或代码修复后旧报告已失效 | **Building Audit** → [SDD 最终 Review](skills/subagent-driven-development/references/final-review.md) → [Building Auditor Prompt](templates/building-auditor-prompt.md)；使用 [Building Audit 模板](templates/building-audit-report.md) | 先完成整体审查及最多一次实现缺陷修复与复审。计划正式运行时，按拟运行环境核实并审查 Runtime 合同，再将正式报告与合同登记到同一门禁；**停在 Building Audit Gate**，等用户审阅、接受并在看到报告后授权运行。已完成的任务不重新派发。 |
-| 当前 Building Audit 已生成，但用户尚未接受或尚未在看过报告后授权运行 | **Building Audit Gate 等待** → 呈现问题、限制与 `audit_id`；按用户裁决返回 Proposal/Building 或进入 Runtime | 不修复后自行放行，不重用其他版本的审计。 |
+| 任务均完成，但当前提交尚无 Building Audit；或代码修复后旧报告已失效 | **Building Audit** → [SDD 最终 Review](skills/subagent-driven-development/references/final-review.md) → [Building Auditor Prompt](templates/building-auditor-prompt.md)；使用 [Building Audit 模板](templates/building-audit-report.md) | 先完成整体审查及最多一次实现缺陷修复与复审。计划正式运行时，按拟运行环境核实并审查 Runtime 合同，再将正式报告与合同登记到同一门禁；**停在 Building Audit Gate**，等用户看过对话中的审查结论、限制和报告入口后明确接受并授权运行。已完成的任务不重新派发。 |
+| 当前 Building Audit 已生成，但用户尚未接受或尚未在看到对话审计摘要后授权运行 | **Building Audit Gate 等待** → 呈现问题、限制与 `audit_id`；按用户裁决返回 Proposal/Building 或进入 Runtime | 不修复后自行放行，不重用其他版本的审计。 |
 | Building Audit 已接受，且本次节点／步骤已获授权；该节点步骤尚未全通过 | **Runtime 步骤循环** → [运行规则](references/runtime-stage.md)、[事实记录](templates/runtime-report.md) 与 [自动步骤审查](templates/runtime-task-reviewer-prompt.md) | 按批准的无环步骤图执行、独立审查及最多五轮运行条件修复；未通过的步骤不解锁下游。需改代码或科学方案时分别返回 Building／Proposal。 |
-| 当前节点步骤均通过，尚无该节点正式审计 | **节点 Runtime Audit** → [审查规则](references/runtime-audit.md)、[独立 Reviewer](templates/runtime-auditor-prompt.md) 与 [报告模板](templates/runtime-audit-report.md) | 整体初审、最多一次允许范围内集中修复及复审后形成绑定节点 `run_hash` 的正式报告；**停在节点用户门禁**。 |
+| 当前节点步骤均通过，尚无该节点正式审计 | **节点 Runtime Audit** → [审查规则](references/runtime-audit.md)、[独立 Reviewer](templates/runtime-auditor-prompt.md) 与 [报告模板](templates/runtime-audit-report.md) | 整体初审、最多一次允许范围内集中修复及复审后形成绑定节点 `run_hash` 的正式报告，在对话展示主要结果、结论及限制；**停在节点用户门禁**。 |
 | 当前节点正式审计已生成，用户尚未接受当前节点报告 | **节点门禁等待** → 呈现节点完成与未验证范围，按用户裁决路由 | 不自动推进依赖节点，不扩大原运行授权。 |
 | 前置节点已接受，但下一节点未在用户授权范围内 | **运行授权等待** → 呈现已接受节点、下一节点及所需运行范围 | 不启动新节点；接受旧审计不能替代新的运行授权。 |
 | 当前建设批次的节点均获接受，计划还有后续批次 | **下一建设批次** → [批次交接](references/sdd-harness.md#建设批次) | 保存本批已验收证据，进入下一批 Proposal 和 Spec Gate。 |
-| 全部节点审计均获接受、计划目标完成，尚无有效全链条审计 | **最终 Runtime Audit** → [审查规则](references/runtime-audit.md)、[独立 Reviewer](templates/runtime-auditor-prompt.md) 与 [报告模板](templates/runtime-audit-report.md) | 核对已接受节点哈希链、跨节点接口和最终科学结果，形成绑定 `chain_hash` 的独立正式报告；**停在最终用户门禁**。 |
-| 最终全链条审计已生成但用户尚未接受当前最终报告 | **最终门禁等待** → 呈现结论、限制与返回建议 | 不交付，也不沿用旧版本的接受。 |
-| 最终全链条审计已获接受，结果仍对应被审 `chain_hash` | **Runtime Finish** → [交付规则](references/runtime-finish.md) 与 [交付模板](templates/runtime-finish-report.md) | 只整理已审结果、复现信息与解释限制；交付后完成本轮 Proposal。 |
+| 全部计划节点已获接受，结果仍对应各节点的受审版本 | **Runtime Finish** → [交付规则](references/runtime-finish.md) 与 [交付模板](templates/runtime-finish-report.md) | 只整理已审结果、复现信息与解释限制；交付后完成本轮 Proposal。 |
 
 SDD 在当前建设范围内的任务全部完成后执行整体 Review。初审及最多一次自动修复、复审属于 Building Audit 形成前的内部证据，不设正式 `audit_id`；只有含任务验收索引的最终报告写入获批功能单元根目录的 `audits/building/` 后才触发用户门禁，**必须停在该报告，不能顺延 Runtime**。已有正式报告且用户裁决仍为 `pending` 时，不得借用自动修复规则继续返工。会话中断时依据 SDD 账本恢复未完成的审查，不重做已完成任务。
 
 ## 用户门禁
 
 - **Spec Gate：**批准当前 Build Plan 和拟执行的 Task MD 版本；没有批准，不进入 Building。
-- **Building Audit Gate：**当前报告为 `PASS` 或用户明确接受限制的 `PASS_WITH_NOTES`；`audit_user_decision=accepted`、`accepted_audit_id=audit_id`，且用户在看到报告后的后续消息明确授权运行。代码提交、Spec、Plan 或受审 Task MD 变化时重审；受影响的旧授权失效。
-- **Runtime 节点门禁：**每个 Build Plan 验收节点的正式报告为 `PASS` 或用户明确接受限制的 `PASS_WITH_NOTES`；用户接受当前节点审计报告后才解锁获授权的依赖节点。Harness 用审计编号和节点指纹绑定该裁决。自动步骤审查无需逐项人工批准。
-- **最终 Runtime Audit Gate：**全部节点获接受后另审全链条；当前报告为 `PASS` 或用户明确接受限制的 `PASS_WITH_NOTES`，用户接受当前最终审计报告后才可 Runtime Finish。Harness 用审计编号和全链条指纹绑定该裁决。新运行或受影响结果变更时重审。
+- **Building Audit Gate：**当前报告为 `PASS` 或用户明确接受限制的 `PASS_WITH_NOTES`；`audit_user_decision=accepted`、`accepted_audit_id=audit_id`，且用户在看到本版审计摘要后的后续消息明确授权运行。代码提交、Spec、Plan 或受审 Task MD 变化时重审；受影响的旧授权失效。
+- **Runtime 节点门禁：**每个 Build Plan 验收节点的正式报告为 `PASS` 或用户明确接受限制的 `PASS_WITH_NOTES`；用户接受当前节点审计报告后，按 Harness 状态归档并进入后续节点或 Runtime Finish。同一批次内的后续步骤仍按各自的运行授权衔接。Harness 用审计编号和节点指纹绑定该裁决。自动步骤审查无需逐项人工批准。
 
 ## 返工路由与总规则
 

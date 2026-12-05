@@ -5,7 +5,7 @@
 ## 1. 审查对象
 
 - 功能单元及本轮审查目的：
-- `audit_scope: milestone | final_chain`
+- `audit_scope: milestone`
 - Build Plan、受审 Task MD 路径及版本：
 - 已接受的 Building `audit_id` 与代码版本：
 - Runtime Report 路径、节点／步骤及 `run_id`：
@@ -23,7 +23,7 @@
 |---|---|---|---|---|
 | | | | | |
 
-每项需要返工的发现还要记录：批准依据、根因或未知、拟修改对象、受影响产物及下游节点、需要重新审查的节点或全链条范围。
+每项需要返工的发现还要记录：批准依据、根因或未知、拟修改对象、受影响产物及下游节点、需要重新审查的节点。
 
 ## 3. 有待改进或商讨的地方
 
@@ -65,4 +65,4 @@
 - `audit_user_decision: pending`
 - `accepted_runtime_audit_id: null`
 
-`PASS` 或用户接受限制的 `PASS_WITH_NOTES` 才具备提交用户裁决的条件。节点报告获接受后只解锁获授权的后续节点。最终全链条报告获接受后才可进入 Runtime Finish。新运行、代码、Spec、Plan、Task MD 或受影响结果变化会使当前报告失效，必须重新审查。
+`PASS` 或用户接受限制的 `PASS_WITH_NOTES` 才具备提交用户裁决的条件。协调者在对话呈现节点结果、审计结论和限制，取得用户对当前节点的明确裁决。按 Harness 路由继续后续节点，所有节点获接受后进入 Runtime Finish。新运行、代码、Spec、Plan、Task MD 或受影响结果变化会使当前报告失效，必须重新审查。

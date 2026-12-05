@@ -7,7 +7,7 @@
 在**每次正式运行前**核对并记录：
 
 1. 当前 Proposal 的 Build Plan 及拟执行步骤引用的 Task MD 已获批准，源数据身份、资格与目标输出仍适用；
-2. Building Audit 的结论为 `PASS`，或用户已明确接受 `PASS_WITH_NOTES` 的限制；`audit_user_decision=accepted`、`accepted_audit_id=audit_id`，且用户在看到这份报告后的后续消息明确授权运行；
+2. Building Audit 的结论为 `PASS`，或用户已明确接受 `PASS_WITH_NOTES` 的限制；`audit_user_decision=accepted`、`accepted_audit_id=audit_id`，且用户在看到这份报告的对话验收摘要后的后续消息明确授权运行；
 3. 待运行的代码提交与该 Building Audit 审查的 `HEAD` 一致；受审代码、依赖或会改变计算语义的配置若已变更，先返回 Building；
 4. 实际输入与 Build Plan 和 Task MD 的批准身份、版本和资格相符；写入目录、命令及预计资源在获批范围内。
 
@@ -45,7 +45,7 @@ assert no_unreviewed_upstream_output_is_used
 - 逐项核对预期输出是否存在、是否完整以及适用的 schema、样本量、分母、缺失、数值边界和收敛/优化状态。检查结果是运行事实与异常线索，不代替独立审计。性能明显不满足获批规模时记录计时与资源证据，交后续分类；需要改代码则返回 Building。
 - 为本次运行保存可追溯的清单：`run_id`、Building `audit_id`、Spec/Plan 指纹、按完整 ID 绑定的 Task MD 指纹、代码提交、输入身份与指纹、配置指纹、完整命令、环境、输出路径和每项结果的大小/摘要或其他明确的身份依据。对清单的稳定序列化内容计算 SHA-256 作为 `run_hash`；说明采用的序列化和摘要方法，避免把路径或时间戳伪称为内容校验。不同运行或变更后的产物不得共用同一 `run_hash`。
 
-每步尝试记录 `step_id`、`attempt`、受审输入哈希、产物哈希与 `step_run_hash`；验收节点完成时，用固定排序的步骤哈希、上游已接受节点审计 ID、代码/Spec/Plan/Task MD/配置身份计算该节点的 `run_hash`。后续节点只引用已接受的上游身份，不改写旧节点的 `run_hash`。最终全链条审计绑定按依赖顺序排列的已接受节点审计 ID 与节点 `run_hash` 所形成的 `chain_hash`；计算方法和清单须可复核。
+每步尝试记录 `step_id`、`attempt`、受审输入哈希、产物哈希与 `step_run_hash`；验收节点完成时，用固定排序的步骤哈希、上游已接受节点审计 ID、代码/Spec/Plan/Task MD/配置身份计算该节点的 `run_hash`。后续节点只引用已接受的上游身份，不改写旧节点的 `run_hash`。交付时由 Harness 核对所有已接受节点及其结果。
 
 ## 自动步骤审查与返工
 
@@ -56,7 +56,7 @@ assert no_unreviewed_upstream_output_is_used
 
 需要回到 Building 时，通过 `runtime-return` 记录用户裁决。Harness 归档前一周期的步骤、审计和 Building 任务证据，并清空本轮修复计数及 Building 门禁。用现有获批规格重新注册任务，生成不同版本的证据与审计，经用户的新接受与运行授权后再执行。
 
-当前批次节点均获接受且还有后续批次时，按 [建设批次交接](sdd-harness.md#建设批次) 保存原审计和已发布结果，再定稿下一批。最终全链条审计等完整计划的节点均获接受后进行。
+当前批次节点均获接受且还有后续批次时，按 [建设批次交接](sdd-harness.md#建设批次) 保存原审计和已发布结果，再定稿下一批。完整计划的节点均获接受后进入 Runtime Finish。
 
 需要回到 Proposal 时，先登记 `runtime-return` 以保存旧规格快照和两阶段证据，再修订规范路径下的 Build Plan 与 Task MD。用户批准修订版后，用 [Harness 的 `proposal-rebind`](sdd-harness.md#runtime-命令) 绑定新规格并开始新 Building 周期。新审计与运行授权绑定新的合同和 `run_id`。
 
@@ -64,6 +64,6 @@ assert no_unreviewed_upstream_output_is_used
 
 采用当前路径约定的 Build Plan，其运行工作区为 `.tmp/sdd/<plan-id>/runtime/<run_id>/`。Harness 根据 [Runtime Report 模板](../templates/runtime-report.md)在其中的 `reports/` 记录每次尝试和节点事实，`reviews/` 保存独立步骤审查及技术初审，`evidence/` 保存合同、授权、审计裁决和发布绑定，`attempts/` 保留每次尝试的文件。早期已绑定运行继续使用原路径。`audits/runtime/` 根目录存放正式 Runtime Audit Markdown。功能单元根目录的 `reports/` 在 Runtime Finish 保存面向读者的交付说明。
 
-当前获准验收节点的步骤完成后停止并进入[节点 Runtime Audit](runtime-audit.md)；未完成时保留事实和返工记录，按上方自动循环或返回阶段处理。正式节点审计一经生成即停在用户门禁，不得自行批准后续节点。所有节点接受后再进行独立的全链条结果审计；未获接受前不得 Runtime Finish。
+当前获准验收节点的步骤完成后停止并进入[节点 Runtime Audit](runtime-audit.md)；未完成时保留事实和返工记录，按上方自动循环或返回阶段处理。正式节点审计一经生成即停在用户门禁，不得自行批准后续节点。所有节点均获接受后才可 Runtime Finish。
 
 任务按完整 Task ID 和 AC 绑定运行证据。复用产物前核对身份、接口和资格，并沿批准依赖图重验受影响输出。

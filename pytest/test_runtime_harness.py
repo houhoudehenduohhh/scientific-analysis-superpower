@@ -388,8 +388,8 @@ def test_runtime_attachments_are_local_but_bound_scientific_input_can_be_externa
     assert attempt["inputs"]["source"]["path"] == str(external_data.resolve())
 
 
-@pytest.mark.parametrize("hash_free_finish", [False, True])
-def test_runtime_lifecycle_requires_independent_review_and_distinct_user_gates(scenario, hash_free_finish):
+@pytest.mark.parametrize("legacy_status", [None, "pending", "accepted"])
+def test_runtime_lifecycle_requires_independent_review_and_distinct_user_gates(scenario, legacy_status):
     scenario.cli("runtime-run", "S1", "--actor", "executor", denied="Runtime has not been initialized")
     scenario.initialize()
     scenario.run("S1", denied="not authorized")
@@ -414,37 +414,43 @@ def test_runtime_lifecycle_requires_independent_review_and_distinct_user_gates(s
     third = scenario.run("S3")
     assert Path(third["outputs"]["results/data/s3.txt"]["path"]).read_text() == "sample!!!"
     scenario.review(third)
-    scenario.accept("N02", scenario.audit("N02"))
-    finish = scenario.root / "reports" / "runtime_finish.md"
+    finish = scenario.file("reports/runtime_finish.md", "## 阶段性结果\n计数为三。\n\n## 结果局限\n仅为测试数据。\n")
     scenario.cli("runtime-finish", "--artifact", finish, denied="not accepted")
-    final = scenario.audit("final_chain")
-    assert final["scope_hash"] != node["scope_hash"]
-    scenario.cli("runtime-finish", "--artifact", finish, denied="Runtime Audit gate")
-    scenario.accept("final_chain", final)
-    scope = scenario.cli("runtime-scope", "final_chain")
-    audit_ids = [final["audit_id"], *[node["audit_id"] for node in scope["nodes"]]]
-    results = [record["path"] for outputs in scope["outputs"].values() for record in outputs.values()]
-    if hash_free_finish:
-        sections = ["## 阶段性结果", "计数为三。", "## 结果局限", "仅为测试数据。"]
-        links = [f"- [审定结果 {index}]({Path(path).as_posix()})" for index, path in enumerate(results, 1)]
-        for omitted, message in [
-            (audit_ids[0], "accepted runtime_audit_id"),
-            (audit_ids[1], "each accepted milestone audit"),
-            (links[0], "link each audited output"),
-        ]:
-            report_lines = [*sections[:2], *audit_ids, *links, *sections[2:]]
-            report_lines.remove(omitted)
-            scenario.file(finish, "\n\n".join(report_lines) + "\n")
-            scenario.cli("runtime-finish", "--artifact", finish, denied=message)
-        report = "\n\n".join([*sections[:2], *audit_ids, *links, *sections[2:]]) + "\n"
-        assert all(node["run_hash"] not in report for node in scope["nodes"])
-    else:
-        report = "\n".join(["## 当前状态与追溯", "## 结果概览", "## 已审结果清单", "## 关键发现与限制",
-                            "## 复现与交付核对", final["scope_hash"], *audit_ids,
-                            *[node["run_hash"] for node in scope["nodes"]], *results])
-    scenario.file("reports/runtime_finish.md", report)
-    assert scenario.cli("runtime-finish", "--artifact", finish)["status"] == "runtime_finished"
-    assert (final["scope_hash"] in finish.read_text(encoding="utf-8")) == (not hash_free_finish)
+    scenario.accept("N02", scenario.audit("N02"))
+    legacy_audit = None
+    caveats = ["Cross-node comparisons use distinct sampling frames."]
+    if legacy_status:
+        scope = scenario.cli("runtime-scope", "final_chain")
+        legacy_audit = {
+            "audit_id": scope["audit_id"], "scope_hash": scope["scope_hash"],
+            "assessment": "PASS_WITH_NOTES", "limitations": caveats,
+        }
+        status = "final_chain_audit_gate"
+        if legacy_status == "accepted":
+            legacy_audit["acceptance"] = {"accepted_limitations": caveats}
+            status = "runtime_finish_pending"
+        state = json.loads(scenario.state.read_text(encoding="utf-8"))
+        state["status"] = state["runtime"]["status"] = status
+        state["runtime"]["audits"]["final_chain"] = legacy_audit
+        scenario.file(scenario.state, state)
+    assert scenario.cli("runtime-status")["status"] == "runtime_finish_pending"
+    scenario.cli("allowed", "dispatch_runtime_finish")
+    before = scenario.state.read_bytes()
+    scenario.cli("runtime-audit", "final_chain", denied="retired")
+    scenario.cli("runtime-accept", "final_chain", denied="retired")
+    assert scenario.state.read_bytes() == before
+    delivery = scenario.cli("runtime-finish", "--artifact", finish)
+    assert delivery["status"] == "runtime_finished"
+    assert [node["node_id"] for node in delivery["node_audits"]] == ["N01", "N02"]
+    assert set(delivery["result_manifest"]) == {"S1", "S2", "S3"}
+    assert "final_audit_id" not in delivery
+    saved = json.loads(scenario.state.read_text(encoding="utf-8"))["runtime"]
+    assert saved["audits"].get("final_chain") == legacy_audit
+    expected_limitations = {"N01": [], "N02": []}
+    if legacy_status == "accepted":
+        expected_limitations["final_chain"] = caveats
+    assert delivery["limitations"] == saved["finish_results"]["limitations"] == expected_limitations
+    assert saved["finish_results"]["result_manifest"] == delivery["result_manifest"]
 
 
 def test_runtime_rejects_legacy_transition_and_stale_or_unscoped_authority(scenario):

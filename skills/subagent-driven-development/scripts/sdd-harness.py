@@ -26,8 +26,8 @@ STATES = {
     "runtime_authorized": {"runtime_step_pending"}, "runtime_step_pending": {"runtime_step_review_pending"},
     "runtime_step_review_pending": {"runtime_fix_pending", "milestone_audit_pending"},
     "runtime_fix_pending": {"runtime_step_pending", "user_decision_pending", "building_incomplete", "proposal"},
-    "milestone_audit_pending": {"milestone_audit_gate"}, "milestone_audit_gate": {"runtime_step_pending", "final_chain_audit_pending"},
-    "final_chain_audit_pending": {"runtime_finish_pending"}, "runtime_finish_pending": set(),
+    "milestone_audit_pending": {"milestone_audit_gate"}, "milestone_audit_gate": {"runtime_step_pending", "runtime_finish_pending"},
+    "runtime_finish_pending": set(),
 }
 NEXT = {
  "proposal":["resume_or_redispatch_proposer"], "building_incomplete":["resume_or_redispatch_implementer"],
@@ -38,29 +38,28 @@ NEXT = {
  "runtime_step_review_pending":["dispatch_runtime_step_reviewer"],
  "runtime_fix_pending":["retry_runtime_step","return_building","return_proposal"],
  "milestone_audit_pending":["dispatch_milestone_audit"], "milestone_audit_gate":["wait_for_user_decision"],
- "final_chain_audit_pending":["dispatch_final_chain_audit"], "runtime_finish_pending":["dispatch_runtime_finish"],
+ "runtime_finish_pending":["dispatch_runtime_finish"],
  "batch_complete_pending":["advance_next_batch"],
  "user_decision_pending":["wait_for_user_decision"],
  "runtime_authorization_pending":["record_runtime_authorization"],
- "final_chain_audit_gate":["wait_for_user_decision"],
  "runtime_finished":[]}
 PHASE_STATUSES = {
  "proposal":{"proposal"},
  "building":{"building_incomplete","task_review_pending","fix_round_pending","re_review_pending","task_complete","final_review_pending","user_decision_pending"},
  "building_audit":{"building_audit_pending","building_audit_gate"},
  "runtime":{"runtime_authorization_pending","runtime_authorized","runtime_step_pending","runtime_step_review_pending","runtime_fix_pending"},
- "runtime_audit":{"milestone_audit_pending","milestone_audit_gate","batch_complete_pending","final_chain_audit_pending","final_chain_audit_gate"},
+ "runtime_audit":{"milestone_audit_pending","milestone_audit_gate","batch_complete_pending"},
  "runtime_finish":{"runtime_finish_pending","runtime_finished"}}
 ACTION_TARGETS = {
  "resume_or_redispatch_proposer":{"building_incomplete"}, "resume_or_redispatch_implementer":{"building_incomplete"},
  "dispatch_task_reviewer":{"task_review_pending"}, "dispatch_fix_agent":{"fix_round_pending"}, "dispatch_reviewer":{"re_review_pending"},
  "dispatch_next_task":{"task_review_pending"}, "dispatch_final_review":{"final_review_pending"}, "create_building_audit":{"building_audit_pending"},
- "wait_for_user_decision":{"building_audit_gate","milestone_audit_gate","final_chain_audit_gate","user_decision_pending"},
+ "wait_for_user_decision":{"building_audit_gate","milestone_audit_gate","user_decision_pending"},
  "record_runtime_authorization":{"runtime_authorized"},
  "execute_runtime_step":{"runtime_step_pending"}, "dispatch_runtime_step_reviewer":{"runtime_step_review_pending"},
  "retry_runtime_step":{"runtime_step_pending"}, "return_building":{"building_incomplete"}, "return_proposal":{"proposal"},
  "dispatch_milestone_audit":{"milestone_audit_pending"}, "advance_next_batch":{"proposal"},
- "dispatch_final_chain_audit":{"final_chain_audit_pending"}, "dispatch_runtime_finish":{"runtime_finish_pending"}}
+ "dispatch_runtime_finish":{"runtime_finish_pending"}}
 
 def _phase(status, *, runtime=False):
     if status == "user_decision_pending" and runtime:
@@ -292,7 +291,7 @@ def sync_manifests(root, state):
     write(root/"building/manifest.json",bp)
     rp=read(root/"runtime/manifest.json") if (root/"runtime/manifest.json").exists() else {}
     if state.get("runtime_history") and "runtime" not in state:
-        rp = {"authorized_nodes": [], "steps": {}, "milestone_audit": "blocked", "final_chain_audit": "blocked"}
+        rp = {"authorized_nodes": [], "steps": {}, "milestone_audit": "blocked"}
     rp.update({"phase":"runtime","status":status if phase in {"runtime", "runtime_audit", "runtime_finish"} else "blocked",**view,"building_manifest":"building/manifest.json","evidence":state.get("evidence",rp.get("evidence",{})),"user_acceptance":state.get("user_acceptance",rp.get("user_acceptance"))})
     if "runtime" in state:
         rp.update(state["runtime"])
@@ -452,7 +451,7 @@ def main():
             root = path.parent
             write(root / "analysis-state.json", {"phase": "building", "status": "building_incomplete", "building_manifest": "building/manifest.json", "runtime_manifest": "runtime/manifest.json", "build_plan": refs.get("build_plan"), "next_allowed_actions": NEXT["building_incomplete"]})
             write(root / "building" / "manifest.json", {"phase": "building", "status": "building_incomplete", "tasks": {}, "final_review": "pending", "building_audit": "blocked", "build_plan": refs.get("build_plan"), "runtime_manifest": "runtime/manifest.json"})
-            write(root / "runtime" / "manifest.json", {"phase": "runtime", "status": "blocked", "authorized_nodes": [], "steps": {}, "milestone_audit": "blocked", "final_chain_audit": "blocked", "build_plan": refs.get("build_plan"), "building_manifest": "building/manifest.json"})
+            write(root / "runtime" / "manifest.json", {"phase": "runtime", "status": "blocked", "authorized_nodes": [], "steps": {}, "milestone_audit": "blocked", "build_plan": refs.get("build_plan"), "building_manifest": "building/manifest.json"})
             sync_manifests(root, state)
             with (root / "events.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps({"action": "init", "timestamp": datetime.now(timezone.utc).isoformat()}) + "\n")
         finally:
@@ -466,7 +465,7 @@ def main():
 
 EVIDENCE_REQUIRED = {
     "task_complete", "fix_round_pending", "re_review_pending",
-    "building_audit_pending", "building_audit_gate", "milestone_audit_gate", "final_chain_audit_pending",
+    "building_audit_pending", "building_audit_gate", "milestone_audit_gate",
     "runtime_finish_pending", "runtime_fix_pending",
 }
 
@@ -929,6 +928,11 @@ def _main(args, path):
         print(state["status"])
         return
     validate_evidence(state)
+    if state.get("runtime") and current in {"final_chain_audit_pending", "final_chain_audit_gate"}:
+        import runtime_harness
+
+        current = runtime_harness.project(state["runtime"])
+        state.update(status=current, phase=_phase(current, runtime=True), next_allowed_actions=NEXT[current])
     if args.action.startswith("runtime-"):
         import runtime_harness
 
