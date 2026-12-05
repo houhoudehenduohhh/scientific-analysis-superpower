@@ -388,8 +388,8 @@ def test_runtime_attachments_are_local_but_bound_scientific_input_can_be_externa
     assert attempt["inputs"]["source"]["path"] == str(external_data.resolve())
 
 
-@pytest.mark.parametrize("legacy_pending", [False, True])
-def test_runtime_lifecycle_requires_independent_review_and_distinct_user_gates(scenario, legacy_pending):
+@pytest.mark.parametrize("legacy_status", [None, "pending", "accepted"])
+def test_runtime_lifecycle_requires_independent_review_and_distinct_user_gates(scenario, legacy_status):
     scenario.cli("runtime-run", "S1", "--actor", "executor", denied="Runtime has not been initialized")
     scenario.initialize()
     scenario.run("S1", denied="not authorized")
@@ -417,10 +417,21 @@ def test_runtime_lifecycle_requires_independent_review_and_distinct_user_gates(s
     finish = scenario.file("reports/runtime_finish.md", "## 阶段性结果\n计数为三。\n\n## 结果局限\n仅为测试数据。\n")
     scenario.cli("runtime-finish", "--artifact", finish, denied="not accepted")
     scenario.accept("N02", scenario.audit("N02"))
-    if legacy_pending:
+    legacy_audit = None
+    caveats = ["Cross-node comparisons use distinct sampling frames."]
+    if legacy_status:
+        scope = scenario.cli("runtime-scope", "final_chain")
+        legacy_audit = {
+            "audit_id": scope["audit_id"], "scope_hash": scope["scope_hash"],
+            "assessment": "PASS_WITH_NOTES", "limitations": caveats,
+        }
+        status = "final_chain_audit_gate"
+        if legacy_status == "accepted":
+            legacy_audit["acceptance"] = {"accepted_limitations": caveats}
+            status = "runtime_finish_pending"
         state = json.loads(scenario.state.read_text(encoding="utf-8"))
-        state["status"] = state["runtime"]["status"] = "final_chain_audit_gate"
-        state["runtime"]["audits"]["final_chain"] = {"audit_id": "historical-audit"}
+        state["status"] = state["runtime"]["status"] = status
+        state["runtime"]["audits"]["final_chain"] = legacy_audit
         scenario.file(scenario.state, state)
     assert scenario.cli("runtime-status")["status"] == "runtime_finish_pending"
     scenario.cli("allowed", "dispatch_runtime_finish")
@@ -434,7 +445,11 @@ def test_runtime_lifecycle_requires_independent_review_and_distinct_user_gates(s
     assert set(delivery["result_manifest"]) == {"S1", "S2", "S3"}
     assert "final_audit_id" not in delivery
     saved = json.loads(scenario.state.read_text(encoding="utf-8"))["runtime"]
-    assert saved["audits"].get("final_chain") == ({"audit_id": "historical-audit"} if legacy_pending else None)
+    assert saved["audits"].get("final_chain") == legacy_audit
+    expected_limitations = {"N01": [], "N02": []}
+    if legacy_status == "accepted":
+        expected_limitations["final_chain"] = caveats
+    assert delivery["limitations"] == saved["finish_results"]["limitations"] == expected_limitations
     assert saved["finish_results"]["result_manifest"] == delivery["result_manifest"]
 
 

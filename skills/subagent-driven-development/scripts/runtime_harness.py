@@ -2110,6 +2110,9 @@ class Runtime:
             "limitations": {**{node: run.data["audits"][node]["limitations"] for node, run in self.previous_nodes.items()},
                             **{node: self.data["audits"][node]["limitations"] for node in self.data["node_order"]}},
         }
+        legacy_audit = self.data["audits"].get("final_chain", {})
+        if legacy_audit.get("acceptance"):
+            result["limitations"]["final_chain"] = legacy_audit["limitations"]
         self.data["finish"] = fingerprint(report)
         self.data["finish_results"] = result
         self.save("runtime-finish")
