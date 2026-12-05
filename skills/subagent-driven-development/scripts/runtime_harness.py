@@ -1649,7 +1649,7 @@ class Runtime:
             "task_specs": self.contract["task_specs"], "contract_sha256": self.data["contract_ref"]["sha256"],
         }
         if name == "final_chain":
-            require(not self.data.get("next_batch"), "final Runtime Audit requires all Building batches")
+            require(not self.data.get("next_batch"), "Runtime Finish requires all Building batches")
             scope["nodes"] = [{"node_id": node, **self.accepted_node(node)}
                               for node in [*self.previous_nodes, *self.data["node_order"]]]
             scope["outputs"] = {}
@@ -1682,15 +1682,11 @@ class Runtime:
         name = args.value
         scope = self.scope(name)
         require(name not in self.data["audits"], "Runtime Audit already registered; current user gate is pending or accepted")
-        summary = self.node_report(name, scope) if name != "final_chain" else None
+        summary = self.node_report(name, scope)
         audit, receipt = self.read_attachment(args.evidence)
         require(audit.get("scope_hash") == scope["scope_hash"], "Runtime Audit scope hash mismatch")
         auditor = text(audit.get("auditor"), "independent auditor").strip().casefold()
-        relevant = scope.get("steps", self.data["steps"])
-        definitions = self.steps
-        if name == "final_chain":
-            relevant = {**{step: run.data["steps"][step] for step, run in self.previous_steps.items()}, **relevant}
-            definitions = {**{step: run.steps[step] for step, run in self.previous_steps.items()}, **definitions}
+        relevant = scope["steps"]
         require(all(auditor != attempt["start"]["actor"].strip().casefold()
                     for attempts in relevant.values() for attempt in attempts),
                 "Runtime Audit must be independent of all executors in scope")
@@ -1705,17 +1701,16 @@ class Runtime:
             earlier_reports.extend(item["report"] for item in [*run["archived_audits"], *run["audits"].values()])
         execution_reports = [record["facts"]["report"] for attempts in relevant.values() for record in attempts]
         step_reviews = [record["review"]["report"] for attempts in relevant.values() for record in attempts]
-        distinct_file(report_record, [*earlier_reports, *execution_reports, *step_reviews, *([summary] if summary else [])],
+        distinct_file(report_record, [*earlier_reports, *execution_reports, *step_reviews, summary],
                       "formal Runtime Audit")
         self.verify_report_layout(report, "runtime")
         report_content = report.read_text(encoding="utf-8")
         if self.runtime_root is not None:
-            nodes = [node["node_id"] for node in scope["nodes"]] if name == "final_chain" else [name]
-            verify_runtime_index(report_content, nodes, {step: definitions[step] for step in relevant})
+            verify_runtime_index(report_content, [name], {step: self.steps[step] for step in relevant})
         if "report_sha256" in audit:
             require(audit["report_sha256"] == report_record["sha256"], "Runtime Audit report fingerprint mismatch")
         else:
-            markdown_field(report_content, "chain_hash" if name == "final_chain" else "run_hash", scope["scope_hash"])
+            markdown_field(report_content, "run_hash", scope["scope_hash"])
             markdown_field(report_content, "accepted_run_hash", "null")
             markdown_field(report_content, "accepted_chain_hash", "null")
         for field, value in [("audit_scope", scope["audit_scope"]), ("runtime_audit_id", scope["audit_id"]),
@@ -1762,8 +1757,7 @@ class Runtime:
         require(audit and not audit.get("acceptance"), "current Runtime Audit is missing or already accepted")
         acceptance, receipt = self.read_attachment(args.evidence)
         scope = self.scope(name)
-        if name != "final_chain":
-            self.node_report(name, scope)
+        self.node_report(name, scope)
         require(audit["assessment"] in PASS, "current Runtime Audit assessment requires a return decision")
         require(acceptance.get("audit_id") == audit["audit_id"] and acceptance.get("scope_hash") == audit["scope_hash"]
                 and scope["scope_hash"] == audit["scope_hash"], "Runtime Audit acceptance scope mismatch")
@@ -1781,7 +1775,7 @@ class Runtime:
                 "Runtime Audit acceptance must be after formal report registration")
         verify_audit(audit)
         record = {**acceptance, "receipt": receipt}
-        if self.runtime_root is not None and name != "final_chain":
+        if self.runtime_root is not None:
             self.publish(audit, scope, record)
         else:
             audit["acceptance"] = record
@@ -2096,12 +2090,8 @@ class Runtime:
         return {"route": route, **result}
 
     def finish(self, args):
-        audit = self.data["audits"].get("final_chain")
-        require(audit and audit.get("acceptance"), "final Runtime Audit not accepted")
         require("finish" not in self.data, "Runtime Finish already recorded")
         scope = self.scope("final_chain")
-        require(scope["scope_hash"] == audit["scope_hash"], "accepted Runtime chain changed")
-        verify_audit(audit)
         report = inside(self.root, args.artifact, "reports")
         require(report.suffix.lower() == ".md", "Runtime Finish must be Markdown")
         content = report.read_text(encoding="utf-8")
@@ -2109,42 +2099,24 @@ class Runtime:
         headings = [(index, line.strip()) for index, line in enumerate(lines) if re.match(r" {0,3}#{1,6}[ \t]+", line)]
         if headings and headings[0][1].startswith("# "):
             headings = headings[1:]
-        current_layout = [heading for _, heading in headings] == ["## 阶段性结果", "## 结果局限"]
-        if self.runtime_root is not None or current_layout:
-            require(current_layout, "Runtime Finish requires exactly the sections 阶段性结果 and 结果局限")
-            first, second = [index for index, _ in headings]
-            require(any(line.strip() for line in lines[first + 1:second]) and any(line.strip() for line in lines[second + 1:]),
-                    "Runtime Finish sections require a result and its limitations")
-        else:
-            headings = ["## 当前状态与追溯", "## 结果概览", "## 已审结果清单", "## 关键发现与限制", "## 复现与交付核对"]
-            require(all(heading in content for heading in headings), "Runtime Finish must follow the approved template")
-            require(scope["scope_hash"] in content and audit["audit_id"] in content,
-                    "Runtime Finish must identify the accepted chain_hash and runtime_audit_id")
-            for identity in scope["nodes"]:
-                require(identity["run_hash"] in content, "Runtime Finish must identify each accepted milestone run_hash")
-        if self.runtime_root is None:
-            delivery = "\n".join(lines) if current_layout else content
-            require(audit["audit_id"] in delivery, "Runtime Finish must identify the accepted runtime_audit_id")
-            for identity in scope["nodes"]:
-                require(identity["audit_id"] in delivery, "Runtime Finish must identify each accepted milestone audit")
-            for outputs in scope["outputs"].values():
-                for output in outputs.values():
-                    require(output["path"] in delivery or Path(output["path"]).as_posix() in delivery,
-                            "Runtime Finish must link each audited output")
+        require([heading for _, heading in headings] == ["## 阶段性结果", "## 结果局限"],
+                "Runtime Finish requires exactly the sections 阶段性结果 and 结果局限")
+        first, second = [index for index, _ in headings]
+        require(any(line.strip() for line in lines[first + 1:second]) and any(line.strip() for line in lines[second + 1:]),
+                "Runtime Finish sections require a result and its limitations")
         result = {
-            "run_id": self.run_id, "chain_hash": scope["scope_hash"], "final_audit_id": audit["audit_id"],
+            "run_id": self.run_id, "chain_hash": scope["scope_hash"],
             "node_audits": scope["nodes"], "result_manifest": scope["outputs"],
             "limitations": {**{node: run.data["audits"][node]["limitations"] for node, run in self.previous_nodes.items()},
-                            **{name: binding["limitations"] for name, binding in self.data["audits"].items()}},
+                            **{node: self.data["audits"][node]["limitations"] for node in self.data["node_order"]}},
         }
         self.data["finish"] = fingerprint(report)
-        if self.runtime_root is not None:
-            self.data["finish_results"] = result
+        self.data["finish_results"] = result
         self.save("runtime-finish")
         return {"status": "runtime_finished", "report": self.data["finish"], **result}
 
     def status(self):
-        return self.data
+        return {**self.data, "status": project(self.data)}
 
 
 def dispatch(args, state, save, verify_report_layout, *, state_path=None):
@@ -2157,6 +2129,8 @@ def dispatch(args, state, save, verify_report_layout, *, state_path=None):
         require(runtime.data, "Runtime has not been initialized")
         require(args.action in {"runtime-status", "runtime-return"} or not runtime.data.get("return_stage"),
                 "Runtime is on return-stage hold")
+        require(args.value != "final_chain" or args.action == "runtime-scope",
+                "Final-chain Runtime Audit is retired; use node audits and Runtime Finish")
         handlers = {
             "runtime-authorize": runtime.authorize, "runtime-run": runtime.run, "runtime-review": runtime.review,
             "runtime-report": runtime.report,
@@ -2171,7 +2145,7 @@ def dispatch(args, state, save, verify_report_layout, *, state_path=None):
                 runtime.attachment_path(record["path"])
                 verify_file(record)
             verify_building_gate(state.get("building_gate"), state, runtime.root, runtime.contract["code_commit"])
-        pending = {name for name, audit in runtime.data["audits"].items() if not audit.get("acceptance")}
+        pending = {name for name, audit in runtime.data["audits"].items() if name != "final_chain" and not audit.get("acceptance")}
         if pending:
             accepted_scope = runtime.data["audits"].get(args.value, {}).get("acceptance")
             require(args.action in {"runtime-status", "runtime-scope"} or
@@ -2194,12 +2168,9 @@ def project(data):
         return {"Building": "building_incomplete", "Proposal": "proposal",
                 "Decision": "user_decision_pending"}[data["return_stage"]]
     audits = data["audits"]
-    final = audits.get("final_chain")
-    if final:
-        return "runtime_finish_pending" if final.get("acceptance") else "final_chain_audit_gate"
     if all(audits.get(node, {}).get("acceptance") for node in data["node_order"]):
-        return "batch_complete_pending" if data.get("next_batch") else "final_chain_audit_pending"
-    if any(not audit.get("acceptance") for audit in audits.values()):
+        return "batch_complete_pending" if data.get("next_batch") else "runtime_finish_pending"
+    if any(name != "final_chain" and not audit.get("acceptance") for name, audit in audits.items()):
         return "milestone_audit_gate"
     attempts = data["steps"]
     contract = data["contract"]

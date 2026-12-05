@@ -58,11 +58,13 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 
 ## Runtime 命令
 
+旧版全链条报告与裁决留在原记录中。旧末审等待状态按实际节点验收状态判定下一步。`runtime-scope final_chain` 可作只读证据核对。
+
 沿用同一 `state.json` 和 `sdd-harness.py`。命令表中的动作都使用 `python <Harness路径> <state.json> <命令>`。
 
 新计划的合同、交接和运行回执保存在本次工作树的 `.tmp/sdd/<计划名>/runtime/<run_id>/evidence/`。Harness 写入的尝试与节点事实记录在同次运行的 `reports/`，独立步骤审查在 `reviews/`。旧运行按原绑定路径恢复。科学输入可使用方案已批准的外部路径，合同继续记录其身份和指纹。
 
-新一轮 Proposal 使用功能单元内未用过的 `run_id`，因为正式产物在功能单元内按运行版本发布。新计划的运行输出先写入对应运行的 `attempts/`。节点获接受时，Harness 核验并发布到 `results/<data、plot 或 smoke_test>/<运行版本>/<逻辑路径>`，保留旧次结果。完成所有节点验收后另做最终全链条审计，单节点也使用同一流程。
+新一轮 Proposal 使用功能单元内未用过的 `run_id`，因为正式产物在功能单元内按运行版本发布。新计划的运行输出先写入对应运行的 `attempts/`。节点获接受时，Harness 核验并发布到 `results/<data、plot 或 smoke_test>/<运行版本>/<逻辑路径>`，保留旧次结果。完成所有节点验收后直接进入 Runtime Finish。
 
 | 命令 | 输入及职责 |
 |---|---|
@@ -74,14 +76,14 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 | `runtime-interrupt <step_id> --evidence <中断确认.json>` | 确认旧尝试的进程已停止后记录失败，交独立步骤审查。 |
 | `runtime-review <step_id> --evidence <步骤审查.json>` | 绑定对本次尝试的独立审查和逐 AC 裁决。 |
 | `runtime-report <node_id>` | 生成并绑定当前节点的事实汇总，供独立审查使用。 |
-| `runtime-scope <node_id或final_chain>` | 生成当前审查范围的证据索引与哈希。 |
-| `runtime-audit-repair <node_id或final_chain> --evidence <初审返工.json>` | 正式审计登记前，按同一范围内的独立初审证据集中修复一次，重审受影响的步骤和节点。 |
-| `runtime-audit <node_id或final_chain> --evidence <审计登记.json>` | 绑定正式审计报告并停在用户门禁。 |
-| `runtime-accept <node_id或final_chain> --evidence <用户接受.json>` | 登记用户对所呈现版本的明确接受。 |
-| `runtime-return <step_id、node_id或final_chain> --evidence <返工裁决.json>` | 绑定当前步骤或正式审计的裁决，按受影响范围返工或交回上游。 |
+| `runtime-scope <node_id>` | 生成当前审查范围的证据索引与哈希。 |
+| `runtime-audit-repair <node_id> --evidence <初审返工.json>` | 正式审计登记前，按同一范围内的独立初审证据集中修复一次，重审受影响的步骤和节点。 |
+| `runtime-audit <node_id> --evidence <审计登记.json>` | 绑定正式审计报告并停在用户门禁。 |
+| `runtime-accept <node_id> --evidence <用户接受.json>` | 登记用户对所呈现版本的明确接受。 |
+| `runtime-return <step_id或node_id> --evidence <返工裁决.json>` | 绑定当前步骤或正式审计的裁决，按受影响范围返工或交回上游。 |
 | `runtime-next-batch` | 核对本批所有里程碑的 Runtime Audit 已获接受，归档当前周期并进入下一批 Proposal。 |
 | `proposal-rebind --build-plan <修订的 Build Plan 路径> --evidence <新Spec批准.json>` | 在 Runtime 返回 Proposal 或完成建设批次交接后登记用户新批准的计划和任务指纹，开始新 Building 周期。 |
-| `runtime-finish --artifact <交付说明.md>` | 核对最终审计接受和证据身份，登记交付说明。 |
+| `runtime-finish --artifact <交付说明.md>` | 复核所有节点的接受、证据和结果指纹，登记交付说明。 |
 
 协调者负责从对话取得真实的用户裁决、派发独立 Agent 并记录身份。Harness 校验提交给它的版本、范围、字段和证据，聊天用户与子 Agent 身份由调用方提供。
 
@@ -101,13 +103,13 @@ Building 收尾时核实正式运行位置的输入、环境与调用方式，�
 
 若旧版本在未绑定合同的情况下已经登记，保留原报告。补齐合同后，为同一受审版本生成一份有新路径、新 `audit_id` 和 `parent_audit_id`（原审计编号）的修订报告。调用 `revise-building-audit`，再用独立的新回执路径登记 Building gate，保留旧报告、旧回执以及此前已绑定的合同文件。合同有变化时使用新文件路径。修订登记后向用户呈现新报告，取得新的接受和具体步骤授权。原代码审查记录可继续使用。已有明确合同指纹的旧版审计仍按其原记录核验。
 
-Building 交接记录将 `audit_id`、`report_sha256`、`assessment`、代码与规格指纹、`contract_sha256`、`spec_approval_ref`、`report_presented_at`、`accepted_at`、`acceptance_ref` 和已接受限制关联起来。单独登记运行授权的 `audit_id`、`contract_sha256`、`authorized_at`、`user_message_ref`、`steps`。用户在看过 Building Audit 之后，可在一条消息中分别表达接受和运行授权。
+Building 交接记录将 `audit_id`、`report_sha256`、`assessment`、代码与规格指纹、`contract_sha256`、`spec_approval_ref`、`report_presented_at`、`accepted_at`、`acceptance_ref` 和已接受限制关联起来。单独登记运行授权的 `audit_id`、`contract_sha256`、`authorized_at`、`user_message_ref`、`steps`。用户在看到当前 Building Audit 的对话验收摘要之后，可在一条消息中分别表达接受和运行授权。
 
 步骤审查 JSON 使用 `step_run_hash`、`reviewer`、`verdict`、逐 AC 的 `acs`、`route`、`report`。正式审计登记使用 `scope_hash`、`auditor`、`assessment`、`report`、`report_sha256`、`limitations`、`route`；用户接受使用 `audit_id`、`scope_hash`、`accepted_at`、`user_message_ref`、`accepted_limitations`。成功裁决的 `route` 为 `null`。接受记录独立保留，登记后的审计 Markdown 保持原样。
 
 正式审计等待裁决期间可以只读查询状态和审查范围。唯一能推进状态的命令是针对当前审计且身份匹配的 `runtime-accept` 或 `runtime-return`。另一独立节点即使已就绪也须等当前裁决。
 
-Runtime 内返工记录绑定本次 `step_run_hash` 或审计 `scope_hash` 并写明原因和拟修复对象。正式报告后的返工裁决同时包含 `decided_at`、`user_message_ref` 和适用的 `audit_id`。需要重跑节点或全链条时，列出返工 `steps` 及受影响运行条件 `changes`。
+Runtime 内返工记录绑定本次 `step_run_hash` 或审计 `scope_hash` 并写明原因和拟修复对象。正式报告后的返工裁决同时包含 `decided_at`、`user_message_ref` 和适用的 `audit_id`。需要重跑受影响节点时，列出返工 `steps` 及受影响运行条件 `changes`。
 
 上下游产物同时受损时，用最早受影响且已有正式审计的节点作为本次 `runtime-return` 的范围。在同一份 `artifact_loss` 清单中列明该范围及其受影响下游的已审损失，`steps` 列出这些产物的生产步骤。Harness 在归档前核对受影响范围和未变更证据。下游步骤仍须等上游新审计获接受，下游重跑须重新授权。
 

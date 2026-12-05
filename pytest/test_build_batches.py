@@ -300,17 +300,16 @@ def test_two_batches_use_separate_gates_and_finalize_all_accepted_results(tmp_pa
     case.cli("runtime-return", "N03", "--evidence", current_return, denied="already used")
     case.accept_scope("N03", audit, message_ref="user-building-B01", denied="already used by an earlier batch")
     case.accept_scope("N03", audit)
-    case.audit_scope("final_chain", auditor="first-batch-executor", denied="independent of all executors")
     scope = case.cli("runtime-scope", "final_chain")
     assert [item["node_id"] for item in scope["nodes"]] == ["N01", "N02", "N03"]
     previous_output = Path(scope["outputs"]["R01"]["results/data/region/status.csv"]["path"])
     contents = previous_output.read_bytes()
     previous_output.write_bytes(b"tampered")
     state_before = case.state.read_bytes()
-    case.cli("runtime-scope", "final_chain", denied="fingerprint changed")
+    blocked = case.file("reports/blocked-finish.md", "## 阶段性结果\nFixture\n\n## 结果局限\nSynthetic")
+    case.cli("runtime-finish", "--artifact", blocked, denied="fingerprint changed")
     assert case.state.read_bytes() == state_before
     previous_output.write_bytes(contents)
-    case.accept_scope("final_chain", case.audit_scope("final_chain"))
     finish = case.file("reports/finish.md", "# Synthetic\n\n## 阶段性结果\n\nFixture\n\n## 结果局限\n\nSynthetic")
     delivery = case.cli("runtime-finish", "--artifact", finish)
     assert set(delivery["result_manifest"]) == {"R01", "R02", "R03"}

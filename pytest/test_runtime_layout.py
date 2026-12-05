@@ -409,26 +409,23 @@ def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, histo
         assert not (tmp_path / "results/data/golden-r02").exists()
         assert (tmp_path / "results/plot/golden/count.png").read_bytes() == b"1\n"
 
-    final = audit("final_chain", sequence)
-    assert final["audit_id"] != node["audit_id"]
-    assert final["scope_hash"] != node["scope_hash"]
-    assert len(list((tmp_path / "audits/runtime").glob("*.md"))) == sequence
-    project.cli("runtime-finish", "--artifact", finish, denied="Runtime Audit gate")
-    accept("final_chain", final, sequence, denied="its own user decision", user_message_ref="user-accept-1")
-    accept("final_chain", final, sequence)
+    assert manifest()["status"] == "runtime_finish_pending"
+    assert len(list((tmp_path / "audits/runtime").glob("*.md"))) == sequence - 1
+    project.cli("runtime-audit", "final_chain", denied="retired")
+    scope = project.cli("runtime-scope", "final_chain")
     invalid = put("reports/invalid-finish.md", finish.read_text(encoding="utf-8") + "\n## 技术清单\n额外章节。\n")
     project.cli("runtime-finish", "--artifact", invalid, denied="exactly the sections")
-    result_path = Path(final["outputs"]["R01"][outputs[0]]["path"])
+    result_path = Path(scope["outputs"]["R01"][outputs[0]]["path"])
     result_path.unlink()
     result_path.write_bytes(b"tampered")
     project.cli("runtime-finish", "--artifact", finish, denied="fingerprint changed")
     result_path.write_bytes(b"1\n")
     completed = project.cli("runtime-finish", "--artifact", finish)
-    assert completed["chain_hash"] == final["scope_hash"]
-    assert completed["result_manifest"] == final["outputs"] == manifest()["finish_results"]["result_manifest"]
+    assert completed["chain_hash"] == scope["scope_hash"]
+    assert completed["result_manifest"] == scope["outputs"] == manifest()["finish_results"]["result_manifest"]
     for logical, delivery in completed["result_manifest"]["R01"].items():
         _, category, name = logical.split("/", 2)
         version = "golden-r03" if reopen else "golden"
         assert Path(delivery["path"]) == tmp_path / "results" / category / version / name
         assert fingerprint(Path(delivery["path"])) == delivery["sha256"]
-    assert sorted(item.suffix for item in (tmp_path / "audits/runtime").iterdir()) == [".md"] * sequence
+    assert sorted(item.suffix for item in (tmp_path / "audits/runtime").iterdir()) == [".md"] * (sequence - 1)
