@@ -822,6 +822,57 @@ def test_return_to_building_starts_clean_cycle_after_repaired_task(tmp_path):
     assert scenario.run("S1")["exit_code"] == 0
 
 
+def test_pilot_proposal_return_requires_an_open_idle_node(monkeypatch):
+    monkeypatch.syspath_prepend(str(HARNESS.parent))
+    from runtime_harness import proposal_return_steps
+
+    pilot = {"facts": {}, "review": {"verdict": "PASS"}}
+    data = {"audits": {}, "steps": {"R02": [pilot], "R03": []}, "reopen": {},
+            "contract": {"steps": {"R02": {"node": "N02"}, "R03": {"node": "N02"}}}}
+    assert proposal_return_steps(data) == {"R02"}
+    assert not proposal_return_steps({**data, "steps": {"R02": [pilot], "R03": [{"start": {}}]}})
+    assert not proposal_return_steps({**data, "steps": {"R02": [pilot], "R03": [pilot]}})
+    assert not proposal_return_steps({**data, "audits": {"N02": {"acceptance": {}}}})
+    assert not proposal_return_steps({**data, "audits": {"N02": {"acceptance": {"approved": True}}}})
+    assert not proposal_return_steps({**data, "reopen": {"R02": True}})
+
+
+def test_user_can_return_to_proposal_after_passed_pilot(scenario):
+    scenario.initialize()
+    scenario.authorize(["S1"])
+    pilot = scenario.run("S1")
+    scenario.review(pilot)
+    decision = {
+        "step_run_hash": pilot["step_run_hash"], "route": "Proposal",
+        "reason": "Pilot passed but user chose a different scientific specification",
+        "user_message_ref": "user-requests-proposal-after-pilot",
+        "decided_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    def request(**changes):
+        return scenario.file(".tmp/pilot-return.json", {**decision, **changes})
+
+    before = scenario.state.read_bytes()
+    scenario.cli("runtime-return", "S1", "--evidence", request(step_run_hash="0" * 64),
+                 denied="return attempt hash mismatch")
+    scenario.cli("runtime-return", "S1", "--evidence", request(route="Building"), denied="requires a failed")
+    scenario.cli("runtime-return", "S1", "--evidence", request(user_message_ref="user-runtime-S1"),
+                 denied="already used")
+    assert scenario.state.read_bytes() == before
+    scenario.cli("allowed", "return_proposal")
+    result = scenario.cli("runtime-return", "S1", "--evidence", request())
+    assert result["route"] == "Proposal"
+
+    returned = json.loads(scenario.state.read_text(encoding="utf-8"))
+    assert returned["status"] == "proposal" and "runtime" not in returned
+    history = returned["runtime_history"][-1]
+    assert history["steps"]["S1"][-1]["review"]["verdict"] == "PASS"
+    assert history["steps"]["S2"] == [] and history["audits"] == {}
+    assert history["return_decisions"][-1]["decision"] == decision
+    assert returned["building_history"][-1]["spec_snapshots"]
+    scenario.cli("runtime-run", "S2", "--actor", "executor", denied="proposal-rebind")
+
+
 @pytest.mark.parametrize("batch_id", [None, "B01"], ids=["legacy", "first-batch"])
 def test_return_to_proposal_rebind_requires_new_approval_and_preserves_history(scenario, batch_id):
     returned = scenario.return_step("Proposal")

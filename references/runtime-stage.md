@@ -58,6 +58,8 @@ assert no_unreviewed_upstream_output_is_used
 
 当前批次节点均获接受且还有后续批次时，按 [建设批次交接](sdd-harness.md#建设批次) 保存原审计和已发布结果，再定稿下一批。完整计划的节点均获接受后进入 Runtime Finish。
 
+同一节点内已有步骤通过独立审查，但仍有步骤未启动时，用户可以明确要求退回 Proposal。此时用通过步骤的 `step_run_hash` 登记裁决。任何 Runtime 尝试仍在运行，或已有正式节点审计待裁决时，先按相应流程处理。
+
 需要回到 Proposal 时，先登记 `runtime-return` 以保存旧规格快照和两阶段证据，再修订规范路径下的 Build Plan 与 Task MD。用户批准修订版后，用 [Harness 的 `proposal-rebind`](sdd-harness.md#runtime-命令) 绑定新规格并开始新 Building 周期。新审计与运行授权绑定新的合同和 `run_id`。
 
 ## 阶段产物与停止

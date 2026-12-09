@@ -52,6 +52,8 @@ SDD 在当前建设范围内的任务全部完成后执行整体 Review。初审
 
 ## 返工路由与总规则
 
+同一未审计节点内，已通过独立步骤审查且仍有未启动步骤时，用户可以按[运行规则](references/runtime-stage.md)绑定通过步骤并退回 Proposal。
+
 科学问题、源数据资格、概念算法或关键假设改变 → Proposal；代码偏离批准方案或需要工程改动 → Building，随后重新 Building Audit；运行环境、获准配置、缓存或可恢复失败且代码与方案仍适用 → Runtime。结果“不理想”先由 Runtime Audit 分类，不直接据此修改 Build Plan 或代码。Runtime Report 只是事实记录，不等于 Runtime Audit。
 
 只围绕一个功能单元工作。正式文档默认中文；`specs/`、`reports/`、`audits/` 只存 Markdown。一次性探查文件用毕删除；SDD 临时工作区留存供 Agent 复查与恢复。`scripts/profile_data.py` 是可选的只读数据概况工具，不能代替源数据资格和科学判断。每次回复说明**当前阶段、所用依据、产物、门禁状态、下一步模块**，不把测试通过或进程退出码当作科学结果可信的证明。

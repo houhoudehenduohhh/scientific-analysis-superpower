@@ -72,6 +72,15 @@ for _status, _actions in NEXT.items():
     for _action in _actions:
         if _action not in ACTION_TARGETS: raise RuntimeError("action missing mapping: " + _action)
 
+def runtime_actions(data, status):
+    from runtime_harness import proposal_return_steps
+
+    actions = NEXT[status]
+    if "return_proposal" not in actions and proposal_return_steps(data):
+        return [*actions, "return_proposal"]
+    return actions
+
+
 def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
@@ -249,8 +258,10 @@ def validate_evidence(state):
             raise SystemExit("task spec reference missing: " + task_id)
         _validate_record({"path": task["task_spec_path"], "sha256": task["task_spec_sha256"]}, "task:" + task_id)
     status = state.get("status")
-    if status in NEXT and state.get("next_allowed_actions") != NEXT[status]:
-        raise SystemExit("next_allowed_actions mismatch")
+    actions = state.get("next_allowed_actions")
+    if status in NEXT and actions != NEXT[status]:
+        if not (state.get("runtime") and actions == runtime_actions(state["runtime"], status)):
+            raise SystemExit("next_allowed_actions mismatch")
     acceptance = state.get("user_acceptance")
     if acceptance and acceptance.get("accepted"):
         if acceptance.get("accepted_state") != "building_audit_gate":
@@ -274,7 +285,7 @@ def sync_manifests(root, state):
             view["next_batch"] = prior["next_batch"]
     if "git" in state:
         view["git"] = state["git"]
-    write(root/"analysis-state.json", {"phase":phase,"status":status,**view,"building_manifest":"building/manifest.json","runtime_manifest":"runtime/manifest.json","next_allowed_actions":list(NEXT.get(status, []))})
+    write(root/"analysis-state.json", {"phase":phase,"status":status,**view,"building_manifest":"building/manifest.json","runtime_manifest":"runtime/manifest.json","next_allowed_actions":state.get("next_allowed_actions", NEXT.get(status, []))})
     bp=read(root/"building/manifest.json") if (root/"building/manifest.json").exists() else {}
     if state.get("building_history") and not state.get("tasks"):
         bp = {"final_review": "pending", "building_audit": "blocked"}
@@ -933,13 +944,16 @@ def _main(args, path):
 
         current = runtime_harness.project(state["runtime"])
         state.update(status=current, phase=_phase(current, runtime=True), next_allowed_actions=NEXT[current])
+    if state.get("runtime"):
+        state["next_allowed_actions"] = runtime_actions(state["runtime"], current)
     if args.action.startswith("runtime-"):
         import runtime_harness
 
         def save_runtime(event):
             data = state["runtime"]
             target = runtime_harness.project(data)
-            state.update(status=target, phase=_phase(target, runtime=True), next_allowed_actions=NEXT[target])
+            state.update(status=target, phase=_phase(target, runtime=True),
+                         next_allowed_actions=runtime_actions(data, target))
             data["status"] = target
             if data.get("return_stage") in {"Building", "Proposal"}:
                 archive_building_cycle(root, state, data)
@@ -1060,7 +1074,7 @@ def _main(args, path):
     if args.action == "allowed":
         action=args.allowed_action or args.value
         if not action: raise SystemExit("allowed requires --action ACTION")
-        allowed=NEXT.get(current, [])
+        allowed=state["next_allowed_actions"] if state.get("runtime") else NEXT.get(current, [])
         if action not in allowed: raise SystemExit(f"action not allowed: {action} (allowed: {', '.join(allowed)})")
         if action == "create_building_audit":
             require_overall_review(state["evidence"].get("building_audit_pending", []))

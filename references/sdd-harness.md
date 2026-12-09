@@ -80,7 +80,7 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 | `runtime-audit-repair <node_id> --evidence <初审返工.json>` | 正式审计登记前，按同一范围内的独立初审证据集中修复一次，重审受影响的步骤和节点。 |
 | `runtime-audit <node_id> --evidence <审计登记.json>` | 绑定正式审计报告并停在用户门禁。 |
 | `runtime-accept <node_id> --evidence <用户接受.json>` | 登记用户对所呈现版本的明确接受。 |
-| `runtime-return <step_id或node_id> --evidence <返工裁决.json>` | 绑定当前步骤或正式审计的裁决，按受影响范围返工或交回上游。 |
+| `runtime-return <step_id或node_id> --evidence <返工裁决.json>` | 绑定当前步骤或正式审计的裁决，按受影响范围返工或交回上游。节点尚有未启动步骤且无正式审计时，可用已通过步骤的 `step_run_hash` 和独立用户裁决退回 Proposal。 |
 | `runtime-next-batch` | 核对本批所有里程碑的 Runtime Audit 已获接受，归档当前周期并进入下一批 Proposal。 |
 | `proposal-rebind --build-plan <修订的 Build Plan 路径> --evidence <新Spec批准.json>` | 在 Runtime 返回 Proposal 或完成建设批次交接后登记用户新批准的计划和任务指纹，开始新 Building 周期。 |
 | `runtime-finish --artifact <交付说明.md>` | 复核所有节点的接受、证据和结果指纹，登记交付说明。 |
