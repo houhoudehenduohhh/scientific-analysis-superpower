@@ -2046,15 +2046,24 @@ class Runtime:
         if name in self.steps:
             require(not recover_loss, "artifact loss recovery requires a registered Runtime Audit")
             attempts = self.data["steps"][name]
-            require(attempts and attempts[-1].get("review", {}).get("verdict") in FAIL,
-                    "step return requires a failed Runtime Task Review")
+            verdict = attempts[-1].get("review", {}).get("verdict") if attempts else None
+            pilot_return = verdict == "PASS" and route == "Proposal"
+            if pilot_return:
+                require(name in proposal_return_steps(self.data),
+                        "passed-step return requires an unaudited node with an unstarted step and no active Runtime attempt")
+                used = runtime_message_refs(self.data)
+                for prior in self.state.get("runtime_history", []):
+                    used.update(runtime_message_refs(prior))
+                require(user_message not in used, "Runtime return decision message already used")
+            else:
+                require(verdict in FAIL, "step return requires a failed Runtime Task Review")
             attempt = attempts[-1]
             facts = self.check_attempt(attempt, outputs=False)
             verify_review(attempt["review"])
             require(facts["step_run_hash"] == decision.get("step_run_hash"), "return attempt hash mismatch")
             limit = len(attempts) > 5 and attempt["review"]["route"] == "Runtime"
-            require(route in {"Building", "Proposal", "Decision"} and
-                    (route == attempt["review"]["route"] or limit or attempt["review"]["route"] == "Decision"),
+            require(pilot_return or (route in {"Building", "Proposal", "Decision"} and
+                    (route == attempt["review"]["route"] or limit or attempt["review"]["route"] == "Decision")),
                     "step return must follow the current review route or exhausted repair limit")
             require(decided_at > timestamp(facts["finished_at"]), "return decision must follow the current attempt")
         else:
@@ -2161,6 +2170,21 @@ def dispatch(args, state, save, verify_report_layout, *, state_path=None):
         return handlers[args.action](args)
     except subprocess.CalledProcessError as error:
         raise SystemExit("Git worktree verification failed: " + str(error.stderr).strip()) from None
+
+
+def proposal_return_steps(data):
+    """Find reviewed checkpoints that can anchor a user-directed Proposal return."""
+    audits = data["audits"]
+    attempts = data["steps"]
+    if (data.get("return_stage") or data.get("finish") or
+            any(name != "final_chain" and not audit.get("acceptance") for name, audit in audits.items()) or
+            any(runs and "facts" not in runs[-1] for runs in attempts.values())):
+        return set()
+    definitions = data["contract"]["steps"]
+    open_nodes = {definitions[step]["node"] for step, runs in attempts.items() if not runs} - audits.keys()
+    return {step for step, runs in attempts.items()
+            if definitions[step]["node"] in open_nodes and step not in data["reopen"]
+            and runs and runs[-1].get("review", {}).get("verdict") == "PASS"}
 
 
 def project(data):
