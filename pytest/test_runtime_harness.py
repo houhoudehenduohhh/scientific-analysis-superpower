@@ -822,6 +822,72 @@ def test_return_to_building_starts_clean_cycle_after_repaired_task(tmp_path):
     assert scenario.run("S1")["exit_code"] == 0
 
 
+def test_runtime_recovers_late_remote_completion_and_routes_to_building(scenario):
+    scenario.config.write_text("reject", encoding="utf-8")
+    for step in scenario.contract["steps"].values():
+        step["config"]["sha256"] = fingerprint(scenario.config)
+    scenario.initialize()
+    scenario.authorize(["S1"])
+    attempt = scenario.run("S1")
+    assert attempt["exit_code"] != 0 and not attempt["all_outputs_present"]
+    original = scenario.review(attempt, verdict="BLOCKED", route="Runtime")
+    state = scenario.state.read_bytes()
+    recovery = scenario.state.parent / "runtime" / scenario.contract["run_id"] / "recovery/S1-r01"
+
+    def binding(path):
+        return {"path": str(path), "sha256": fingerprint(path)}
+
+    remote = scenario.file(recovery / "remote-terminal.json", {"remote_job": "job-123", "exit_code": 0})
+    result = scenario.file(recovery / "result.txt", "recovered output with a numerical defect")
+    completion_path = scenario.root / ".tmp/completion.json"
+    completion = {
+        "run_id": attempt["run_id"], "step_id": "S1", "step_run_hash": attempt["step_run_hash"],
+        "code_commit": attempt["code_commit"], "remote_job_id": "job-123", "exit_code": 0,
+        "completed_at": datetime.now(timezone.utc).isoformat(), "remote_receipt": binding(remote),
+        "outputs": {"results/data/s1.txt": binding(result)},
+    }
+    report = scenario.root / "audits/runtime/task-review/recovered.md"
+    recovered = {"step_run_hash": attempt["step_run_hash"], "prior_review_sha256": original["receipt"]["sha256"],
+                 "reviewer": "recovery-reviewer", "verdict": "CHANGES_REQUIRED", "route": "Building",
+                 "acs": {"T01-AC01": "CHANGES_REQUIRED"}, "completion": str(completion_path), "report": str(report)}
+
+    def register(*, denied=None, **completion_overrides):
+        scenario.file(completion_path, {**completion, **completion_overrides})
+        scenario.file(report, f"# Recovered review\nstep_run_hash: {attempt['step_run_hash']}\n"
+                      f"completion_sha256: {fingerprint(completion_path)}\nverdict: CHANGES_REQUIRED\n"
+                      'return_stage: Building\nac_statuses: {"T01-AC01":"CHANGES_REQUIRED"}\n')
+        return scenario.cli("runtime-review-recovered", "S1", "--evidence",
+                            scenario.file(".tmp/recovered-review.json", recovered), denied=denied)
+
+    register(denied="recovered completion step_run_hash mismatch", step_run_hash="0" * 64)
+    register(denied="recovered output set differs", outputs={"results/data/other.txt": binding(result)})
+    assert scenario.state.read_bytes() == state
+    registered = register()
+    before = json.loads(state)["runtime"]["steps"]["S1"][0]
+    after = json.loads(scenario.state.read_text(encoding="utf-8"))["runtime"]["steps"]["S1"]
+    assert len(after) == 1
+    assert {key: after[0][key] for key in before} == before
+    assert after[0]["recovery_review"]["route"] == "Building"
+    scenario.run("S1", denied="recovered evidence requires an upstream return")
+    scenario.authorize(["S2"])
+    scenario.run("S2", denied="dependency S1")
+
+    decision = {"step_run_hash": attempt["step_run_hash"], "route": "Building",
+                "reason": "Recovered results prove a numerical implementation defect",
+                "user_message_ref": "user-return-after-recovery", "decided_at": datetime.now(timezone.utc).isoformat()}
+    evidence = scenario.file(".tmp/recovered-return.json", decision)
+    scenario.cli("runtime-return", "S1", "--evidence", evidence, denied="must bind the recovered review")
+    evidence = scenario.file(evidence, {**decision, "recovery_review_sha256": registered["receipt"]["sha256"]})
+    original_output = result.read_bytes()
+    result.write_bytes(b"changed")
+    scenario.cli("runtime-return", "S1", "--evidence", evidence, denied="fingerprint changed")
+    result.write_bytes(original_output)
+    assert scenario.cli("runtime-return", "S1", "--evidence", evidence)["route"] == "Building"
+    archived = json.loads(scenario.state.read_text(encoding="utf-8"))
+    assert archived["status"] == "building_incomplete" and "runtime" not in archived
+    assert archived["runtime_history"][-1]["steps"]["S1"] == after
+
+
 def test_pilot_proposal_return_requires_an_open_idle_node(monkeypatch):
     monkeypatch.syspath_prepend(str(HARNESS.parent))
     from runtime_harness import proposal_return_steps
