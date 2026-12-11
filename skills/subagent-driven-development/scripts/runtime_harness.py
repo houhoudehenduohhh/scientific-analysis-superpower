@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 
 
 COMMANDS = {
-    "runtime-init", "runtime-authorize", "runtime-run", "runtime-review",
+    "runtime-init", "runtime-authorize", "runtime-run", "runtime-review", "runtime-review-recovered",
     "runtime-report", "runtime-scope", "runtime-audit", "runtime-accept", "runtime-audit-repair",
     "runtime-return", "runtime-interrupt", "runtime-finish", "runtime-status", "runtime-next-batch",
 }
@@ -1404,6 +1404,7 @@ class Runtime:
             return None
         latest = attempts[-1]
         facts = self.check_attempt(latest, outputs=False)
+        require(not latest.get("recovery_review"), "recovered evidence requires an upstream return")
         review = latest.get("review")
         require(review, "previous attempt needs independent Runtime Task Review")
         require(review["verdict"] != "PASS", "Runtime step already passed")
@@ -1597,14 +1598,56 @@ class Runtime:
         }
         return self.finish_attempt(attempt, facts, interrupted=True)
 
+    def recovered_completion(self, attempt, facts, review):
+        original = attempt.get("review")
+        require(original and original["verdict"] in FAIL and original["route"] == "Runtime"
+                and (facts["exit_code"] != 0 or not facts["all_outputs_present"]),
+                "recovered review requires an incomplete or failed attempt routed to Runtime")
+        require(facts["node_id"] not in self.data["audits"] and facts["step_id"] not in self.data["reopen"]
+                and not any(runs and "facts" not in runs[-1] for runs in self.data["steps"].values()),
+                "recovered review requires an unaudited, idle Runtime scope")
+        verify_review(original)
+        require(review.get("prior_review_sha256") == original["receipt"]["sha256"],
+                "recovered review does not bind the original review receipt")
+        require(review.get("verdict") in FAIL and review.get("route") in {"Building", "Proposal"},
+                "recovered review must identify a blocking Building or Proposal finding")
+
+        completion, receipt = self.read_attachment(review.get("completion"))
+        for key in ("run_id", "step_id", "step_run_hash", "code_commit"):
+            require(completion.get(key) == facts[key], f"recovered completion {key} mismatch")
+        text(completion.get("remote_job_id"), "remote job identity")
+        finished_at = timestamp(completion.get("completed_at"))
+        require(finished_at >= timestamp(facts["started_at"]) and type(completion.get("exit_code")) is int,
+                "recovered completion requires a terminal remote result")
+        workspace = self.runtime_root or self.run_workspace(self.root, self.run_id)
+        recovered = workspace / "recovery" / f"{facts['step_id']}-r{facts['attempt']:02d}"
+
+        def bind(value):
+            value = objects(value, "recovered file binding")
+            path = canonically_inside(recovered / text(value.get("path"), "recovered file path"), recovered)
+            binding = {"path": str(path), "sha256": matches(value.get("sha256"), SHA256, "recovered file SHA-256")}
+            verify_file(binding)
+            return binding
+
+        outputs = objects(completion.get("outputs"), "recovered outputs", nonempty=True)
+        require(outputs.keys() == facts["output_destinations"].keys(),
+                "recovered output set differs from the approved attempt")
+        bound = {name: bind(value) for name, value in outputs.items()}
+        source = bind(completion.get("remote_receipt"))
+        paths = [record["path"] for record in [source, *bound.values()]]
+        require(len(set(paths)) == len(paths), "recovered output and receipt paths must be distinct")
+        return {"receipt": receipt, "remote_receipt": source, "outputs": bound, "completed_at": completion["completed_at"]}
+
     def review(self, args):
         name = args.value
         step = self.checked_step(name)
         attempts = self.data["steps"][name]
         require(attempts, "Runtime step has no attempt to review")
         attempt = attempts[-1]
-        require("review" not in attempt, "Runtime Task Review already recorded")
-        facts = self.check_attempt(attempt)
+        recovery = args.action == "runtime-review-recovered"
+        key = "recovery_review" if recovery else "review"
+        require(key not in attempt, "Runtime Task Review already recorded")
+        facts = self.check_attempt(attempt, outputs=not recovery)
         review, receipt = self.read_attachment(args.evidence)
         require(review.get("step_run_hash") == facts["step_run_hash"], "Runtime Task Review attempt mismatch")
         reviewer = text(review.get("reviewer"), "step reviewer")
@@ -1616,6 +1659,7 @@ class Runtime:
         require(acs.keys() == set(step["acs"]) and all(value in {"PASS", *FAIL} for value in acs.values()),
                 "Runtime Task Review must evaluate each approved AC")
         review_route(review, verdict)
+        completion = self.recovered_completion(attempt, facts, review) if recovery else None
         if verdict == "PASS":
             if "python_environment" in facts:
                 verify_python_environment(self.state, self.root, facts["python_environment"])
@@ -1626,16 +1670,22 @@ class Runtime:
                   else inside(self.root, review.get("report"), "audits/runtime/task-review"))
         require(report.suffix.lower() == ".md", "Runtime Task Review report must be Markdown")
         report_record = fingerprint(report)
-        distinct_file(report_record, [item["facts"]["report"] for item in attempts],
-                      "Runtime Task Review")
+        prior_reports = [item["facts"]["report"] for item in attempts]
+        if recovery:
+            prior_reports.append(attempt["review"]["report"])
+        distinct_file(report_record, prior_reports, "Runtime Task Review")
         report_content = report.read_text(encoding="utf-8")
         markdown_field(report_content, "step_run_hash", facts["step_run_hash"])
         markdown_field(report_content, "verdict", verdict)
         markdown_field(report_content, "return_stage", review["route"] or "none")
         markdown_field(report_content, "ac_statuses", acs, json_value=True)
-        attempt["review"] = {**review, "report": report_record, "receipt": receipt}
-        self.save("runtime-review")
-        return {"step_id": name, **attempt["review"]}
+        record = {**review, "report": report_record, "receipt": receipt}
+        if completion:
+            markdown_field(report_content, "completion_sha256", completion["receipt"]["sha256"])
+            record.update(completion=completion, registered_at=now())
+        attempt[key] = record
+        self.save(args.action)
+        return {"step_id": name, **record}
 
     def scope(self, name):
         if name in self.scopes:
@@ -2036,7 +2086,7 @@ class Runtime:
             require(name == held["scope"] and route in {"Building", "Proposal"},
                     "resolve the held Runtime scope with a Building or Proposal decision")
             require(all(held["decision"].get(key) == decision.get(key)
-                        for key in ("step_run_hash", "audit_id", "scope_hash")),
+                        for key in ("step_run_hash", "audit_id", "scope_hash", "recovery_review_sha256")),
                     "resolution must bind the held Runtime evidence")
             verify_file(held["receipt"])
             require(decided_at > timestamp(held["decision"]["decided_at"]), "resolution must follow the held decision")
@@ -2061,10 +2111,27 @@ class Runtime:
             facts = self.check_attempt(attempt, outputs=False)
             verify_review(attempt["review"])
             require(facts["step_run_hash"] == decision.get("step_run_hash"), "return attempt hash mismatch")
-            limit = len(attempts) > 5 and attempt["review"]["route"] == "Runtime"
-            require(pilot_return or (route in {"Building", "Proposal", "Decision"} and
-                    (route == attempt["review"]["route"] or limit or attempt["review"]["route"] == "Decision")),
-                    "step return must follow the current review route or exhausted repair limit")
+            recovered = attempt.get("recovery_review")
+            if recovered:
+                verify_review(recovered)
+                completion = recovered["completion"]
+                for binding in [completion["receipt"], completion["remote_receipt"], *completion["outputs"].values()]:
+                    verify_file(binding)
+                require(decision.get("recovery_review_sha256") == recovered["receipt"]["sha256"],
+                        "return decision must bind the recovered review receipt")
+                require(route == recovered["route"] and decided_at > timestamp(completion["completed_at"]),
+                        "return decision must follow the recovered review route and remote completion")
+                require(not any(runs and "facts" not in runs[-1] for runs in self.data["steps"].values()),
+                        "cannot return while a Runtime attempt is active")
+                used = runtime_message_refs(self.data)
+                for prior in self.state.get("runtime_history", []):
+                    used.update(runtime_message_refs(prior))
+                require(user_message not in used, "Runtime return decision message already used")
+            else:
+                limit = len(attempts) > 5 and attempt["review"]["route"] == "Runtime"
+                require(pilot_return or (route in {"Building", "Proposal", "Decision"} and
+                        (route == attempt["review"]["route"] or limit or attempt["review"]["route"] == "Decision")),
+                        "step return must follow the current review route or exhausted repair limit")
             require(decided_at > timestamp(facts["finished_at"]), "return decision must follow the current attempt")
         else:
             audit = self.data["audits"].get(name)
@@ -2145,7 +2212,7 @@ def dispatch(args, state, save, verify_report_layout, *, state_path=None):
                 "Final-chain Runtime Audit is retired; use node audits and Runtime Finish")
         handlers = {
             "runtime-authorize": runtime.authorize, "runtime-run": runtime.run, "runtime-review": runtime.review,
-            "runtime-report": runtime.report,
+            "runtime-report": runtime.report, "runtime-review-recovered": runtime.review,
             "runtime-scope": lambda args: runtime.scope(args.value), "runtime-audit": runtime.audit,
             "runtime-accept": runtime.accept, "runtime-audit-repair": runtime.audit_repair, "runtime-return": runtime.return_stage,
             "runtime-interrupt": runtime.interrupt,
