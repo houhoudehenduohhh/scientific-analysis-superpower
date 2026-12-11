@@ -85,8 +85,10 @@ def test_publication_rolls_back_when_second_output_cannot_be_linked(tmp_path, mo
     assert all(binding(Path(output["path"])) == output for output in outputs.values())
 
 
-@pytest.mark.parametrize("reopen, historical_null", [(False, False), (True, False), (False, True)])
-def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, historical_null):
+@pytest.mark.parametrize("reopen, historical_null, remote_recovery", [
+    (False, False, False), (True, False, False), (False, True, False), (True, False, True),
+])
+def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, historical_null, remote_recovery):
     plan, task = proposal
     project = Scenario.__new__(Scenario)
     project.root = tmp_path
@@ -121,7 +123,8 @@ def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, histo
     project.cli("init", "--build-plan", plan, "--evidence", approval)
     project.cli("register-task", "T01", "--action", "resume_or_redispatch_implementer", "--evidence", task)
     script = put("scripts/build/main.py", "from pathlib import Path\nimport sys\n"
-                 "for name in sys.argv[1:]: Path(name).write_bytes(b'1\\n')\n")
+                 + ("if 'r01' in Path(sys.argv[1]).parts: sys.exit(4)\n" if remote_recovery else "")
+                 + "for name in sys.argv[1:]: Path(name).write_bytes(b'1\\n')\n")
     git("add", str(script))
     git("-c", "commit.gpgsign=false", "commit", "-m", "implement counting fixture")
     head = git("rev-parse", "HEAD")
@@ -319,9 +322,62 @@ def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, histo
         return facts
 
     failed = run_and_review("CHANGES_REQUIRED", "Runtime")
-    retry = put(runtime / "evidence/retry.json", {"step_run_hash": failed["step_run_hash"],
-                "reason": "Synthetic retry", "changes": ["state"]})
-    facts = run_and_review(extra=("--evidence", retry))
+    if remote_recovery:
+        assert failed["exit_code"] == 4 and not failed["outputs"]
+        original = manifest()["steps"]["R01"][0]
+        recovery = runtime / "recovery/R01-r01"
+
+        def binding(path):
+            return {"path": str(path), "sha256": fingerprint(path)}
+
+        remote = put(recovery / "remote-terminal.json", {"job_id": "job-123", "exit_code": 0})
+        recovered_outputs = {}
+        for index, output in enumerate(outputs):
+            path = recovery / f"output-{index}"
+            path.write_bytes(b"1\n")
+            recovered_outputs[output] = binding(path)
+        completion = {
+            **{key: failed[key] for key in ("run_id", "step_id", "step_run_hash", "code_commit")},
+            "remote_job_id": "job-123", "completed_at": clock(), "exit_code": 0,
+            "remote_receipt": binding(remote), "outputs": recovered_outputs,
+        }
+
+        def register(denied=None, **overrides):
+            receipt = put(runtime / "evidence/completion.json", completion | overrides)
+            report = put(runtime / "reviews/recovered.md",
+                         f"# Recovered review\nstep_run_hash: {failed['step_run_hash']}\n"
+                         f"completion_sha256: {fingerprint(receipt)}\nremote_job_id: job-123\n"
+                         'verdict: PASS\nreturn_stage: none\nac_statuses: {"T01-AC01":"PASS"}\n')
+            review = put(runtime / "evidence/recovered-review.json", {
+                "step_run_hash": failed["step_run_hash"], "reviewer": "remote-reviewer", "verdict": "PASS",
+                "acs": {"T01-AC01": "PASS"}, "route": None, "report": str(report), "completion": str(receipt),
+                "prior_review_sha256": original["review"]["receipt"]["sha256"],
+            })
+            return project.cli("runtime-review-recovered", "R01", "--evidence", review, denied=denied)
+
+        register("remote exit code 0", exit_code=4)
+        register("recovered completion run_id mismatch", run_id="different-run")
+        register("recovered output set differs", outputs={outputs[0]: recovered_outputs[outputs[0]]})
+        faulty_output = recovered_outputs[outputs[0]] | {"sha256": "0" * 64}
+        register("fingerprint changed", outputs=recovered_outputs | {outputs[0]: faulty_output})
+        register("remote_job_id", remote_job_id="different-job")
+        assert manifest()["steps"]["R01"] == [original]
+        registered = register()
+        assert manifest()["status"] == "milestone_audit_pending"
+        retained = manifest()["steps"]["R01"]
+        assert len(retained) == 1
+        assert {key: retained[0][key] for key in original} == original
+        assert retained[0]["recovery_review"]["verdict"] == "PASS"
+        project.cli("runtime-run", "R01", "--actor", "executor", denied="Runtime step already passed")
+        candidate = Path(recovered_outputs[outputs[0]]["path"])
+        candidate.write_bytes(b"changed")
+        project.cli("runtime-scope", "N01", denied="fingerprint changed")
+        candidate.write_bytes(b"1\n")
+        facts = failed | {"outputs": registered["completion"]["outputs"]}
+    else:
+        retry = put(runtime / "evidence/retry.json", {"step_run_hash": failed["step_run_hash"],
+                    "reason": "Synthetic retry", "changes": ["state"]})
+        facts = run_and_review(extra=("--evidence", retry))
     assert not (tmp_path / "results").exists()
 
     def audit(scope, sequence):

@@ -631,6 +631,19 @@ def verify_review(record):
     verify_file(record["report"])
 
 
+def effective_review(attempt):
+    return attempt.get("recovery_review") or attempt.get("review", {})
+
+
+def effective_facts(attempt):
+    """Resolve usable outputs while preserving the original attempt identity."""
+    facts = attempt["facts"]
+    recovered = attempt.get("recovery_review")
+    if recovered and recovered["verdict"] == "PASS":
+        return {**facts, "outputs": recovered["completion"]["outputs"]}
+    return facts
+
+
 def verify_completed_code(binding, root, commit):
     path = Path(binding["path"])
     if path.is_file() and path.resolve() == path and digest_file(path) == binding["sha256"]:
@@ -1314,10 +1327,17 @@ class Runtime:
             verify_file(facts["interruption"]["receipt"])
         for log in facts["logs"].values():
             verify_file(log)
+        recovered = attempt.get("recovery_review")
+        if recovered and recovered["verdict"] == "PASS":
+            verify_review(recovered)
+            verify_review(attempt["review"])
+            verify_file(recovered["completion"]["receipt"])
+            verify_file(recovered["completion"]["remote_receipt"])
+        effective = effective_facts(attempt)
         if outputs:
-            for name, output in facts["outputs"].items():
+            for name, output in effective["outputs"].items():
                 self.check_output((facts["step_id"], facts["step_run_hash"], name), output, historical=historical)
-        return facts
+        return effective
 
     def check_output(self, key, output, *, historical):
         expected = self.effective_output(key, output)
@@ -1371,7 +1391,7 @@ class Runtime:
 
     def passed_step(self, name):
         attempts = self.data["steps"][name]
-        require(name not in self.data["reopen"] and attempts and attempts[-1].get("review", {}).get("verdict") == "PASS",
+        require(name not in self.data["reopen"] and attempts and effective_review(attempts[-1]).get("verdict") == "PASS",
                 f"dependency {name} has no passing Runtime Task Review")
         attempt = attempts[-1]
         facts = self.check_attempt(attempt)
@@ -1392,7 +1412,7 @@ class Runtime:
             publication, _ = read_json(receipt["path"])
             require(publication["audit_id"] == audit["audit_id"], "Runtime publication audit binding mismatch")
             for step, attempts in binding["steps"].items():
-                facts = attempts[-1]["facts"]
+                facts = effective_facts(attempts[-1])
                 published = self.data["published"].get(facts["step_run_hash"], {})
                 require(publication["outputs"].get(facts["step_run_hash"]) == published
                         and published.keys() == facts["outputs"].keys(), f"Runtime publication is incomplete for {step}")
@@ -1404,10 +1424,10 @@ class Runtime:
             return None
         latest = attempts[-1]
         facts = self.check_attempt(latest, outputs=False)
+        require(effective_review(latest).get("verdict") != "PASS", "Runtime step already passed")
         require(not latest.get("recovery_review"), "recovered evidence requires an upstream return")
         review = latest.get("review")
         require(review, "previous attempt needs independent Runtime Task Review")
-        require(review["verdict"] != "PASS", "Runtime step already passed")
         require(review["route"] == "Runtime", f"Runtime step routed to {review['route']}")
         require(len(attempts) <= 5, "five repair rounds exhausted; user decision required")
         verify_review(review)
@@ -1609,16 +1629,20 @@ class Runtime:
         verify_review(original)
         require(review.get("prior_review_sha256") == original["receipt"]["sha256"],
                 "recovered review does not bind the original review receipt")
-        require(review.get("verdict") in FAIL and review.get("route") in {"Building", "Proposal"},
+        passing = review["verdict"] == "PASS"
+        require(passing or (review["verdict"] in FAIL and review["route"] in {"Building", "Proposal"}),
                 "recovered review must identify a blocking Building or Proposal finding")
 
         completion, receipt = self.read_attachment(review.get("completion"))
         for key in ("run_id", "step_id", "step_run_hash", "code_commit"):
             require(completion.get(key) == facts[key], f"recovered completion {key} mismatch")
-        text(completion.get("remote_job_id"), "remote job identity")
+        job_id = text(completion.get("remote_job_id"), "remote job identity")
         finished_at = timestamp(completion.get("completed_at"))
         require(finished_at >= timestamp(facts["started_at"]) and type(completion.get("exit_code")) is int,
                 "recovered completion requires a terminal remote result")
+        if passing:
+            require(completion["exit_code"] == 0, "passing recovered review requires remote exit code 0")
+            self.verify_attempt_inputs(facts)
         workspace = self.runtime_root or self.run_workspace(self.root, self.run_id)
         recovered = workspace / "recovery" / f"{facts['step_id']}-r{facts['attempt']:02d}"
 
@@ -1627,7 +1651,7 @@ class Runtime:
             path = canonically_inside(recovered / text(value.get("path"), "recovered file path"), recovered)
             binding = {"path": str(path), "sha256": matches(value.get("sha256"), SHA256, "recovered file SHA-256")}
             verify_file(binding)
-            return binding
+            return {**binding, "bytes": path.stat().st_size} if passing else binding
 
         outputs = objects(completion.get("outputs"), "recovered outputs", nonempty=True)
         require(outputs.keys() == facts["output_destinations"].keys(),
@@ -1636,7 +1660,11 @@ class Runtime:
         source = bind(completion.get("remote_receipt"))
         paths = [record["path"] for record in [source, *bound.values()]]
         require(len(set(paths)) == len(paths), "recovered output and receipt paths must be distinct")
-        return {"receipt": receipt, "remote_receipt": source, "outputs": bound, "completed_at": completion["completed_at"]}
+        result = {"receipt": receipt, "remote_receipt": source, "outputs": bound,
+                  "completed_at": completion["completed_at"]}
+        if passing:
+            result["remote_job_id"] = job_id
+        return result
 
     def review(self, args):
         name = args.value
@@ -1663,8 +1691,9 @@ class Runtime:
         if verdict == "PASS":
             if "python_environment" in facts:
                 verify_python_environment(self.state, self.root, facts["python_environment"])
-            require(facts["exit_code"] == 0 and facts["all_outputs_present"] and not facts["evidence_errors"],
-                    "passing Runtime Task Review requires successful execution and intact outputs")
+            if not recovery:
+                require(facts["exit_code"] == 0 and facts["all_outputs_present"] and not facts["evidence_errors"],
+                        "passing Runtime Task Review requires successful execution and intact outputs")
             require(all(value == "PASS" for value in acs.values()), "passing Runtime Task Review requires all ACs to pass")
         report = (self.runtime_file(review.get("report"), "reviews") if self.runtime_root
                   else inside(self.root, review.get("report"), "audits/runtime/task-review"))
@@ -1682,6 +1711,8 @@ class Runtime:
         record = {**review, "report": report_record, "receipt": receipt}
         if completion:
             markdown_field(report_content, "completion_sha256", completion["receipt"]["sha256"])
+            if verdict == "PASS":
+                markdown_field(report_content, "remote_job_id", completion["remote_job_id"])
             record.update(completion=completion, registered_at=now())
         attempt[key] = record
         self.save(args.action)
@@ -1750,7 +1781,8 @@ class Runtime:
         for run in self.state.get("runtime_history", []):
             earlier_reports.extend(item["report"] for item in [*run["archived_audits"], *run["audits"].values()])
         execution_reports = [record["facts"]["report"] for attempts in relevant.values() for record in attempts]
-        step_reviews = [record["review"]["report"] for attempts in relevant.values() for record in attempts]
+        step_reviews = [record[key]["report"] for attempts in relevant.values() for record in attempts
+                        for key in ("review", "recovery_review") if key in record]
         distinct_file(report_record, [*earlier_reports, *execution_reports, *step_reviews, summary],
                       "formal Runtime Audit")
         self.verify_report_layout(report, "runtime")
@@ -1852,7 +1884,8 @@ class Runtime:
     def publish(self, audit, scope, acceptance):
         published = self.data["published"]
         owned = {entry["result"]["path"].casefold() for outputs in published.values() for entry in outputs.values()}
-        candidates = {items[-1]["facts"]["step_run_hash"]: items[-1]["facts"] for items in scope["steps"].values()}
+        candidates = {facts["step_run_hash"]: facts
+                      for facts in (effective_facts(items[-1]) for items in scope["steps"].values())}
         fresh = {key: value for key, value in candidates.items() if key not in published}
         logical_names = [logical for facts in fresh.values() for logical in facts["outputs"]]
         filename = f"publication-{audit['audit_id']}.json"
@@ -2051,7 +2084,7 @@ class Runtime:
                         "artifact loss decision must follow the downstream Runtime Audit gate")
                 require(not acceptance or decision["user_message_ref"] != acceptance["user_message_ref"],
                         "artifact loss recovery requires a separate user decision")
-            facts = next((item.get("facts", {}) for item in self.data["steps"][step]
+            facts = next((effective_facts(item) for item in self.data["steps"][step]
                           if item.get("facts", {}).get("step_run_hash") == attempt_hash), None)
             require(facts and output in facts["outputs"], "artifact loss does not bind an existing attempt output")
             key = (step, attempt_hash, output)
@@ -2096,7 +2129,7 @@ class Runtime:
         if name in self.steps:
             require(not recover_loss, "artifact loss recovery requires a registered Runtime Audit")
             attempts = self.data["steps"][name]
-            verdict = attempts[-1].get("review", {}).get("verdict") if attempts else None
+            verdict = effective_review(attempts[-1]).get("verdict") if attempts else None
             pilot_return = verdict == "PASS" and route == "Proposal"
             if pilot_return:
                 require(name in proposal_return_steps(self.data),
@@ -2113,14 +2146,19 @@ class Runtime:
             require(facts["step_run_hash"] == decision.get("step_run_hash"), "return attempt hash mismatch")
             recovered = attempt.get("recovery_review")
             if recovered:
-                verify_review(recovered)
-                completion = recovered["completion"]
-                for binding in [completion["receipt"], completion["remote_receipt"], *completion["outputs"].values()]:
-                    verify_file(binding)
-                require(decision.get("recovery_review_sha256") == recovered["receipt"]["sha256"],
-                        "return decision must bind the recovered review receipt")
-                require(route == recovered["route"] and decided_at > timestamp(completion["completed_at"]),
-                        "return decision must follow the recovered review route and remote completion")
+                if pilot_return:
+                    self.passed_step(name)
+                    require(decided_at > timestamp(recovered["registered_at"]),
+                            "return decision must follow the recovered review")
+                else:
+                    verify_review(recovered)
+                    completion = recovered["completion"]
+                    for binding in [completion["receipt"], completion["remote_receipt"], *completion["outputs"].values()]:
+                        verify_file(binding)
+                    require(decision.get("recovery_review_sha256") == recovered["receipt"]["sha256"],
+                            "return decision must bind the recovered review receipt")
+                    require(route == recovered["route"] and decided_at > timestamp(completion["completed_at"]),
+                            "return decision must follow the recovered review route and remote completion")
                 require(not any(runs and "facts" not in runs[-1] for runs in self.data["steps"].values()),
                         "cannot return while a Runtime attempt is active")
                 used = runtime_message_refs(self.data)
@@ -2251,7 +2289,7 @@ def proposal_return_steps(data):
     open_nodes = {definitions[step]["node"] for step, runs in attempts.items() if not runs} - audits.keys()
     return {step for step, runs in attempts.items()
             if definitions[step]["node"] in open_nodes and step not in data["reopen"]
-            and runs and runs[-1].get("review", {}).get("verdict") == "PASS"}
+            and runs and effective_review(runs[-1]).get("verdict") == "PASS"}
 
 
 def project(data):
@@ -2269,13 +2307,13 @@ def project(data):
     attempts = data["steps"]
     contract = data["contract"]
     passed = {step for step, runs in attempts.items()
-              if step not in data["reopen"] and runs and runs[-1].get("review", {}).get("verdict") == "PASS"}
+              if step not in data["reopen"] and runs and effective_review(runs[-1]).get("verdict") == "PASS"}
     if any(not audits.get(node) and all(step in passed for step, spec in contract["steps"].items() if spec["node"] == node)
            for node in data["node_order"]):
         return "milestone_audit_pending"
     if any(runs and "review" not in runs[-1] for runs in attempts.values()):
         return "runtime_step_review_pending"
-    if any(runs and runs[-1]["review"]["verdict"] != "PASS" for runs in attempts.values()):
+    if any(runs and effective_review(runs[-1])["verdict"] != "PASS" for runs in attempts.values()):
         return "runtime_fix_pending"
     authorized = {step for step in attempts if permission_is_current(step_permission(data, step), data["reopen"].get(step))}
     if not any(step in authorized and step not in passed for step in attempts):
