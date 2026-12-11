@@ -22,6 +22,7 @@ COMMANDS = {
 PASS = {"PASS", "PASS_WITH_NOTES"}
 FAIL = {"CHANGES_REQUIRED", "BLOCKED"}
 ROUTES = {"Runtime", "Building", "Proposal", "Decision"}
+INTERRUPTED_EVIDENCE = "Interrupted before normal exit status could be recorded"
 RETRY_CONDITIONS = {"environment", "transport", "cache", "scheduler", "state"}
 ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
 SHA256 = r"[0-9a-f]{64}"
@@ -1613,7 +1614,7 @@ class Runtime:
         facts = {
             **start, "finished_at": now(), "elapsed_seconds": None, "exit_code": None, "failure": reason,
             "all_outputs_present": outputs.keys() == start["output_destinations"].keys(),
-            "evidence_errors": ["Interrupted before normal exit status could be recorded"],
+            "evidence_errors": [INTERRUPTED_EVIDENCE],
             "outputs": outputs, "logs": logs, "interruption": {"evidence": evidence, "receipt": receipt},
         }
         return self.finish_attempt(attempt, facts, interrupted=True)
@@ -1642,6 +1643,9 @@ class Runtime:
                 "recovered completion requires a terminal remote result")
         if passing:
             require(completion["exit_code"] == 0, "passing recovered review requires remote exit code 0")
+            errors = facts["evidence_errors"]
+            require(not errors or (facts.get("interruption") and errors == [INTERRUPTED_EVIDENCE]),
+                    "passing recovered review cannot override recorded Runtime evidence errors: " + "; ".join(errors))
             self.verify_attempt_inputs(facts)
         workspace = self.runtime_root or self.run_workspace(self.root, self.run_id)
         recovered = workspace / "recovery" / f"{facts['step_id']}-r{facts['attempt']:02d}"
