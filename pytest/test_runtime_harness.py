@@ -88,6 +88,9 @@ class Scenario:
                            "if os.environ.get('SDD_TEST_UNAPPROVED_ENV'): sys.exit(5)\n"
                            "if os.environ.get('CHECK_NO_USER_SITE') and not sys.flags.no_user_site: sys.exit(6)\n"
                            "if config.read_text() == 'reject': sys.exit(4)\n"
+                           "if config.read_text() == 'mutate-input':\n"
+                           "    source.write_text('different input')\n"
+                           "    sys.exit(4)\n"
                            "if config.read_text() == 'r06' and 'r06' not in target.parts: sys.exit(4)\n"
                            "if target.is_dir(): target /= 's1.txt'\n"
                            "target.write_text(source.read_text() + '!')\n")
@@ -822,14 +825,36 @@ def test_return_to_building_starts_clean_cycle_after_repaired_task(tmp_path):
     assert scenario.run("S1")["exit_code"] == 0
 
 
-def test_runtime_recovers_late_remote_completion_and_routes_to_building(scenario):
-    scenario.config.write_text("reject", encoding="utf-8")
-    for step in scenario.contract["steps"].values():
-        step["config"]["sha256"] = fingerprint(scenario.config)
+@pytest.mark.parametrize("verdict, route, launcher", [
+    ("CHANGES_REQUIRED", "Building", "reject"),
+    ("PASS", None, "reject"),
+    ("PASS", None, "interrupted"),
+    ("PASS", None, "mutate-input"),
+])
+def test_runtime_recovers_late_remote_completion(scenario, verdict, route, launcher):
+    launcher_config = scenario.file("launcher-config.txt", "reject" if launcher == "interrupted" else launcher)
+    scenario.contract["steps"]["S1"]["config"] = {"path": launcher_config.name, "sha256": fingerprint(launcher_config)}
     scenario.initialize()
     scenario.authorize(["S1"])
+    original_input = scenario.source.read_bytes()
     attempt = scenario.run("S1")
     assert attempt["exit_code"] != 0 and not attempt["all_outputs_present"]
+    if launcher == "mutate-input":
+        assert scenario.source.read_bytes() != original_input
+        assert any("fingerprint changed" in error and "input.txt" in error for error in attempt["evidence_errors"])
+        scenario.source.write_bytes(original_input)
+    if launcher == "interrupted":
+        state = json.loads(scenario.state.read_bytes())
+        stored_attempt = state["runtime"]["steps"]["S1"][0]
+        del stored_attempt["facts"]
+        scenario.file(scenario.state, state)
+        interruption = scenario.file(".tmp/interruption.json", {
+            **{key: stored_attempt["start"][key] for key in ("run_id", "step_id", "attempt", "started_at")},
+            "confirmed_not_running": True, "operator": "supervisor", "reason": "fixture supervisor crash",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        attempt = scenario.cli("runtime-interrupt", "S1", "--evidence", interruption)
+        assert attempt["exit_code"] is None and attempt["evidence_errors"]
     original = scenario.review(attempt, verdict="BLOCKED", route="Runtime")
     state = scenario.state.read_bytes()
     recovery = scenario.state.parent / "runtime" / scenario.contract["run_id"] / "recovery/S1-r01"
@@ -848,17 +873,24 @@ def test_runtime_recovers_late_remote_completion_and_routes_to_building(scenario
     }
     report = scenario.root / "audits/runtime/task-review/recovered.md"
     recovered = {"step_run_hash": attempt["step_run_hash"], "prior_review_sha256": original["receipt"]["sha256"],
-                 "reviewer": "recovery-reviewer", "verdict": "CHANGES_REQUIRED", "route": "Building",
-                 "acs": {"T01-AC01": "CHANGES_REQUIRED"}, "completion": str(completion_path), "report": str(report)}
+                 "reviewer": "recovery-reviewer", "verdict": verdict, "route": route,
+                 "acs": {"T01-AC01": verdict}, "completion": str(completion_path), "report": str(report)}
 
     def register(*, denied=None, **completion_overrides):
         scenario.file(completion_path, {**completion, **completion_overrides})
         scenario.file(report, f"# Recovered review\nstep_run_hash: {attempt['step_run_hash']}\n"
-                      f"completion_sha256: {fingerprint(completion_path)}\nverdict: CHANGES_REQUIRED\n"
-                      'return_stage: Building\nac_statuses: {"T01-AC01":"CHANGES_REQUIRED"}\n')
+                      f"completion_sha256: {fingerprint(completion_path)}\nverdict: {verdict}\n"
+                      f"return_stage: {route or 'none'}\nremote_job_id: job-123\n"
+                      f"ac_statuses: {json.dumps(recovered['acs'])}\n")
         return scenario.cli("runtime-review-recovered", "S1", "--evidence",
                             scenario.file(".tmp/recovered-review.json", recovered), denied=denied)
 
+    if launcher == "mutate-input":
+        register(denied="recorded Runtime evidence errors")
+        assert scenario.state.read_bytes() == state
+        scenario.authorize(["S2"])
+        scenario.run("S2", denied="dependency S1")
+        return
     register(denied="recovered completion step_run_hash mismatch", step_run_hash="0" * 64)
     register(denied="recovered output set differs", outputs={"results/data/other.txt": binding(result)})
     assert scenario.state.read_bytes() == state
@@ -867,7 +899,20 @@ def test_runtime_recovers_late_remote_completion_and_routes_to_building(scenario
     after = json.loads(scenario.state.read_text(encoding="utf-8"))["runtime"]["steps"]["S1"]
     assert len(after) == 1
     assert {key: after[0][key] for key in before} == before
-    assert after[0]["recovery_review"]["route"] == "Building"
+    assert after[0]["recovery_review"]["route"] == route
+    if verdict == "PASS":
+        stale = scenario.file(".tmp/stale-pilot-return.json", {
+            "step_run_hash": attempt["step_run_hash"], "route": "Proposal", "reason": "Change the pilot design",
+            "user_message_ref": "pilot-before-recovery", "decided_at": completion["completed_at"],
+        })
+        scenario.cli("runtime-return", "S1", "--evidence", stale, denied="must follow the recovered review")
+        scenario.authorize(["S2"])
+        downstream = scenario.run("S2")
+        assert downstream["exit_code"] == 0
+        upstream = downstream["upstream_steps"]["S1"]
+        assert upstream["step_run_hash"] == attempt["step_run_hash"]
+        assert upstream["outputs"]["results/data/s1.txt"] == registered["completion"]["outputs"]["results/data/s1.txt"]
+        return
     scenario.run("S1", denied="recovered evidence requires an upstream return")
     scenario.authorize(["S2"])
     scenario.run("S2", denied="dependency S1")

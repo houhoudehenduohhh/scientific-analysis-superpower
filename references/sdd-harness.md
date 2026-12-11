@@ -60,7 +60,7 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 
 本地启动或传输失败后，若同次远端作业已经结束，先核实作业身份与全部合同产物。将原始远端凭据和回收产物保存在该运行工作区的 `recovery/<step_id>-rNN/`，保留原失败尝试目录。于 `evidence/` 写完成登记 JSON，字段为 `run_id`、`step_id`、原 `step_run_hash`、`code_commit`、`remote_job_id`、带时区的 `completed_at`、远端 `exit_code`、`remote_receipt` 及 `outputs`。前者用 `{path, sha256}`，后者将合同逻辑输出路径映射到同样的文件绑定。
 
-独立 Reviewer 对回收结果重查全部 AC。沿用步骤审查字段，另填 `prior_review_sha256`（原步骤审查 JSON 指纹）及 `completion`（完成登记 JSON 路径），并在 Markdown 增加 `completion_sha256`。执行 `runtime-review-recovered` 后，用户明确同意上游返工时用 `runtime-return` 登记裁决，继续引用原 `step_run_hash`，并写 `recovery_review_sha256`（补充复审 JSON 指纹）。Harness 保留两份审查和原失败事实，核对回收文件后按补充复审的路线退回。该入口用于确认待返工的缺陷。
+独立 Reviewer 对回收结果重查全部 AC。沿用步骤审查字段，另填 `prior_review_sha256`（原步骤审查 JSON 指纹）及 `completion`（完成登记 JSON 路径），并在 Markdown 增加 `completion_sha256`。执行 `runtime-review-recovered` 后，用户明确同意上游返工时用 `runtime-return` 登记裁决，继续引用原 `step_run_hash`，并写 `recovery_review_sha256`（补充复审 JSON 指纹）。Harness 保留两份审查和原失败事实，核对回收文件后按补充复审的路线退回。远端退出码为 0 且全部 AC 通过时，可登记 `verdict: PASS` 和 `route: null`。Reviewer 应用原请求核对同一远端作业、完成标记与产物，并在 Markdown 中写明 `remote_job_id`。Harness 将补充复审和回收产物绑定到原尝试，用于后续步骤、节点审计和验收发布。
 
 
 旧版全链条报告与裁决留在原记录中。旧末审等待状态按实际节点验收状态判定下一步。`runtime-scope final_chain` 可作只读证据核对。
@@ -80,7 +80,7 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 | `runtime-run <step_id> --actor <执行者> [--evidence <重试记录.json>]` | 核对授权和依赖后运行指定步骤，记录本次尝试。 |
 | `runtime-interrupt <step_id> --evidence <中断确认.json>` | 确认旧尝试的进程已停止后记录失败，交独立步骤审查。 |
 | `runtime-review <step_id> --evidence <步骤审查.json>` | 绑定对本次尝试的独立审查和逐 AC 裁决。 |
-| `runtime-review-recovered <step_id> --evidence <补充复审.json>` | 保留原失败事实和 Runtime 路由审查，绑定同次远端终态和回收产物，将经复审确认的缺陷交回 Building 或 Proposal。 |
+| `runtime-review-recovered <step_id> --evidence <补充复审.json>` | 保留原失败事实和 Runtime 路由审查，绑定同次远端终态和回收产物，复审通过后继续节点内流程，复审发现阻断项时按裁决退回 Building 或 Proposal。 |
 | `runtime-report <node_id>` | 生成并绑定当前节点的事实汇总，供独立审查使用。 |
 | `runtime-scope <node_id>` | 生成当前审查范围的证据索引与哈希。 |
 | `runtime-audit-repair <node_id> --evidence <初审返工.json>` | 正式审计登记前，按同一范围内的独立初审证据集中修复一次，重审受影响的步骤和节点。 |
