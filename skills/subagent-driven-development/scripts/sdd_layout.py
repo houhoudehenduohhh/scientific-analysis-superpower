@@ -397,6 +397,22 @@ def looks_like_script(root, path, record):
         return stream.read(2) == b"#!"
 
 
+def verify_entry_baseline(declarations, prior):
+    for path, status in declarations.items():
+        present = path in prior
+        expected = "既有" if present else "新增或迁移"
+        require(present == (status == "既有"),
+                f"main entry differs from Building Git baseline: {path} (declared {status}, expected {expected})")
+        if present:
+            require(prior[path][0] in {"100644", "100755"},
+                    f"existing main entry must be a regular file at the Building baseline: {path}")
+
+
+def verify_building_entry_baseline(root, plan_path, baseline, *, task_ids):
+    _, declarations = proposal_layout(plan_path, task_ids=task_ids)
+    verify_entry_baseline(declarations, git_tree(root, baseline))
+
+
 def verify_building_paths(root, plan_path, bases, head, *, task_ids=None):
     """Check the audited tree against the original scope of all completed tasks."""
     _, declarations = proposal_layout(plan_path, task_ids=task_ids)
@@ -410,14 +426,11 @@ def verify_building_paths(root, plan_path, bases, head, *, task_ids=None):
         for path in all_entries.keys() - declarations.keys():
             require(prior.get(path) == current.get(path),
                     f"main entry changed outside the current Building batch: {path}")
+    verify_entry_baseline(declarations, prior)
     for path, status in declarations.items():
         require(path in current and current[path][0] in {"100644", "100755"},
                 f"approved main entry missing or not a regular file at audited HEAD: {path}")
-        require((path in prior) == (status == "既有"),
-                f"approved main entry change differs from Building Git scope: {path}")
         if status == "既有":
-            require(prior[path][0] in {"100644", "100755"},
-                    f"existing main entry must be a regular file at the Building baseline: {path}")
             require(in_build(PurePosixPath(path)) or prior[path] == current[path],
                     f"legacy main entry must remain unchanged outside scripts/build/: {path}")
     for path in current.keys() - prior.keys():

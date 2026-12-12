@@ -63,7 +63,8 @@ class BatchedScenario(Scenario):
             "approved_at": approved_at or now(), "user_message_ref": message_ref or f"user-spec-{batch}",
         })
 
-    def build(self, batch, task_id, *, denied_message_ref=None, reject_worktree_report=False, legacy_report=False):
+    def build(self, batch, task_id, *, denied_message_ref=None, reject_worktree_report=False, legacy_report=False,
+              audit_denied=None):
         self.batch = batch
         self.directory = self.state.parent.relative_to(self.root) / "building" / batch
         self.runtime_dir = self.state.parent.relative_to(self.root) / "runtime" / batch
@@ -133,8 +134,12 @@ class BatchedScenario(Scenario):
             self.file(self.state, state)
         else:
             report_path = self.file(self.unit / relative_report, report)
+            before = self.state.read_bytes()
             self.cli("transition", "--to", "building_audit_gate", "--evidence", report_path,
-                     "--artifact", contract_path)
+                     "--artifact", contract_path, denied=audit_denied)
+            if audit_denied:
+                assert self.state.read_bytes() == before
+                return
         gate = self.file(self.directory / "gate.json", {
             "ledger": str(self.file(self.directory / "progress.md",
                                     f"Task {task_id}: complete (commits {base}..{head}, review clean) · {fingerprint(spec)}")),
@@ -279,6 +284,16 @@ def test_two_batches_use_separate_gates_and_finalize_all_accepted_results(tmp_pa
         case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", case.approval("B02", "T02"),
                  denied="completed Building batch plan rows changed")
         replace(case.plan, ENTRY.replace("新增", "既有"), ENTRY)
+        downstream = "| T02 | scripts/build/main.py | 既有 |"
+        replace(case.plan, downstream, downstream.replace("既有", "新增"))
+        state_before = case.state.read_bytes()
+        events = case.state.parent / "events.jsonl"
+        events_before = events.read_bytes()
+        case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", case.approval("B02", "T02"),
+                 denied="declared 新增, expected 既有")
+        assert case.state.read_bytes() == state_before
+        assert events.read_bytes() == events_before
+        replace(case.plan, downstream.replace("既有", "新增"), downstream)
     case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", case.approval("B02", "T02"))
     git(tmp_path, "add", "specs")
     git(tmp_path, "commit", "--quiet", "-m", "approve later task")
@@ -313,6 +328,15 @@ def test_two_batches_use_separate_gates_and_finalize_all_accepted_results(tmp_pa
     finish = case.file("reports/finish.md", "# Synthetic\n\n## 阶段性结果\n\nFixture\n\n## 结果局限\n\nSynthetic")
     delivery = case.cli("runtime-finish", "--artifact", finish)
     assert set(delivery["result_manifest"]) == {"R01", "R02", "R03"}
+
+
+def test_building_audit_preflight_rejects_entry_mislabeled_at_legacy_init(tmp_path):
+    case = BatchedScenario(tmp_path)
+    script = case.file("scripts/build/main.py", "# already committed\n")
+    git(tmp_path, "add", script)
+    git(tmp_path, "commit", "--quiet", "-m", "existing main entry")
+    case.cli("init", "--build-plan", case.plan, "--evidence", case.approval("B01", "T01"))
+    case.build("B01", "T01", audit_denied="declared 新增, expected 既有")
 
 
 def test_current_build_does_not_change_another_batch_main_entry(tmp_path, monkeypatch):
