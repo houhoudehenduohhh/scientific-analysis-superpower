@@ -740,6 +740,7 @@ def verify_completed_plan(plan, completed, state):
 
 def rebind_proposal(args, state, state_path):
     import runtime_harness as runtime
+    import sdd_layout
     import sdd_unit_git as unit_git
 
     prior_runs = state.get("runtime_history", [])
@@ -776,8 +777,12 @@ def rebind_proposal(args, state, state_path):
                       for run in completed for audit in run["audits"].values())
     runtime.require(ref not in prior_refs and runtime.timestamp(approval.get("approved_at")) > runtime.timestamp(eligible_at),
                     "fresh Spec approval must follow the Proposal return and use a new user message")
+    worktree = Path(binding["worktree"])
+    baseline = unit_git.head(worktree)
+    runtime.require(baseline, "Proposal rebind requires a committed Building Git baseline")
+    sdd_layout.verify_building_entry_baseline(worktree, plan["path"], baseline, task_ids=approval["task_specs"])
     state.update(refs={"build_plan": plan, "spec_approval": receipt}, spec_approval=approval,
-                 building_baseline=unit_git.head(Path(binding["worktree"])),
+                 building_baseline=baseline,
                  status="building_incomplete", phase="building", next_allowed_actions=NEXT["building_incomplete"])
 
 
@@ -829,6 +834,13 @@ def register_building_audit(state, state_path, worktree, report, artifact, revis
         runtime.require(all(audit_id != run["building_audit"]["binding"]["audit_id"]
                             for run in state.get("runtime_history", [])),
                         "new Runtime cycle requires a fresh Building Audit audit_id")
+        if structured:
+            baseline = state.get("building_baseline") or state["git"]["baseline_commit"]
+            try:
+                sdd_layout.verify_building_entry_baseline(
+                    worktree, plan["path"], baseline, task_ids=state["spec_approval"]["task_specs"])
+            except (ValueError, OSError) as exc:
+                raise SystemExit(f"Building Audit entry preflight: {exc}") from None
         try:
             inspector = runtime.Runtime(state, None, verify_report_layout, state_path=state_path)
             contract_ref = inspector.preflight_building_contract(artifact)
