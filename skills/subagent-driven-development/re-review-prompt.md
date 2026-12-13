@@ -7,7 +7,7 @@ new breakage. It is not a fresh review — the full review already happened.
 **Purpose:** Verify each finding from the previous review was addressed, and
 that the fix itself broke nothing.
 
-Pass the model and reasoning effort below as subagent creation arguments.
+Omit the `model` creation argument to inherit the current chat model. Pass the `reasoning_effort` below as a creation argument.
 For an overall fix wave, use the same reviewer role and creation arguments in
 whole-branch mode. Provide the Build Plan, initial Overall Review, scoped fix
 package and full current HEAD in place of the single-task brief and task scope.
@@ -15,7 +15,6 @@ package and full current HEAD in place of the single-task brief and task scope.
 ```
 Subagent (general-purpose):
   description: "Re-review Task N fix round R"
-  model: "gpt-6.2-sol"
   reasoning_effort: "low"
   prompt: |
     Scope: [Task fix round / whole-branch fix wave]. The Task fix round is

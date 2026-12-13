@@ -1,6 +1,6 @@
 # Runtime Auditor 独立审查提示词
 
-派一名未执行该次正式运行的 Reviewer。节点审查及其局部复审均在创建工具参数中传入 `model: gpt-6.2-sol` 和 `reasoning_effort: medium`。填写路径和版本后发送；写明本次节点和步骤范围。审查必须基于证据，不预设结果正确或错误。输出必须严格使用 `templates/runtime-audit-report.md` 的六个部分和门禁字段，不得套用通用代码审查格式。
+派一名未执行该次正式运行的 Reviewer。节点审查及其局部复审均在创建工具参数中省略 `model` 以继承当前对话模型，并传入 `reasoning_effort: medium`。填写路径和版本后发送；写明本次节点和步骤范围。审查必须基于证据，不预设结果正确或错误。输出必须严格使用 `templates/runtime-audit-report.md` 的六个部分和门禁字段，不得套用通用代码审查格式。
 
 ```text
 你负责独立 Runtime Audit。本次范围：[milestone]。

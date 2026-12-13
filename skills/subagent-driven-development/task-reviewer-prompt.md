@@ -7,12 +7,11 @@ code quality.
 **Purpose:** Verify one task's implementation matches its requirements (nothing
 more, nothing less) and is well-built (clean, tested, maintainable)
 
-Pass the model and reasoning effort below as subagent creation arguments.
+Omit the `model` creation argument to inherit the current chat model. Pass the `reasoning_effort` below as a creation argument.
 
 ```
 Subagent (general-purpose):
   description: "Review Task N (spec + quality)"
-  model: "gpt-6.2-sol"
   reasoning_effort: "low"
   prompt: |
     You are reviewing one task's implementation: first whether it matches its
