@@ -1,6 +1,6 @@
 # Runtime 步骤独立审查提示词
 
-初审和复审均在创建子 Agent 的工具参数中传入 `model: gpt-6.2-sol` 和 `reasoning_effort: low`。
+初审和复审均在创建子 Agent 的工具参数中省略 `model` 以继承当前对话模型，并传入 `reasoning_effort: low`。
 
 审查记录保存在 `.tmp/sdd/<plan-id>/runtime/<run_id>/reviews/`，文件名含节点、步骤和尝试轮次。
 
