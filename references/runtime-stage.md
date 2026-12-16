@@ -64,6 +64,8 @@ assert no_unreviewed_upstream_output_is_used
 
 同一节点内已有步骤通过独立审查，但仍有步骤未启动时，用户可以明确要求退回 Proposal。此时用通过步骤的 `step_run_hash` 登记裁决。任何 Runtime 尝试仍在运行，或已有正式节点审计待裁决时，先按相应流程处理。
 
+若步骤审查已登记为需修复或证据不足，而用户明确批准改变验收边界，可用 [Runtime 用户规格变更裁决](sdd-harness.md#runtime-用户规格变更裁决) 退回 Proposal。将原步骤审查和产物随旧周期保留。新版规格批准后，再按新版验收条件核对可复用的产物。
+
 需要回到 Proposal 时，先登记 `runtime-return` 以保存旧规格快照和两阶段证据，再修订规范路径下的 Build Plan 与 Task MD。用户批准修订版后，用 [Harness 的 `proposal-rebind`](sdd-harness.md#runtime-命令) 绑定新规格并开始新 Building 周期。新审计与运行授权绑定新的合同和 `run_id`。
 
 ## 阶段产物与停止

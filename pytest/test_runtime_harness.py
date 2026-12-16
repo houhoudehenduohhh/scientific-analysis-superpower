@@ -984,9 +984,78 @@ def test_user_can_return_to_proposal_after_passed_pilot(scenario):
     scenario.cli("runtime-run", "S2", "--actor", "executor", denied="proposal-rebind")
 
 
-@pytest.mark.parametrize("batch_id", [None, "B01"], ids=["legacy", "first-batch"])
-def test_return_to_proposal_rebind_requires_new_approval_and_preserves_history(scenario, batch_id):
-    returned = scenario.return_step("Proposal")
+def test_user_spec_change_preserves_failed_runtime_review_and_outputs(scenario):
+    scenario.initialize()
+    scenario.authorize(["S1"])
+    attempt = scenario.run("S1")
+    review = scenario.review(attempt, "CHANGES_REQUIRED", "Runtime")
+    path = scenario.state
+    before = path.read_bytes()
+    stored = json.loads(before)
+    outputs = {Path(value["path"]): Path(value["path"]).read_bytes() for value in attempt["outputs"].values()}
+    assert outputs
+    decision = {
+        "route": "Proposal", "reason": "User approved a change to the acceptance boundary",
+        "step_run_hash": attempt["step_run_hash"], "review_sha256": review["receipt"]["sha256"],
+        "user_message_ref": "user-approves-new-boundary", "decided_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    def submit(denied=None, **overrides):
+        evidence = scenario.file(".tmp/spec-change-return.json", {**decision, **overrides})
+        return scenario.cli("runtime-return", "S1", "--evidence", evidence, denied=denied)
+
+    submit(denied="follow the current review route")
+    decision["decision_type"] = "user_spec_change"
+    submit("step-scoped Proposal return", route="Building")
+    submit("return attempt hash mismatch", step_run_hash="0" * 64)
+    submit("must bind the original Runtime Task Review receipt", review_sha256="0" * 64)
+    submit("must follow the current review", decided_at=attempt["finished_at"])
+    submit("message already used", user_message_ref="user-runtime-S1")
+    assert path.read_bytes() == before
+
+    running = json.loads(before)
+    running["runtime"]["steps"]["S2"].append({"start": {}})
+    scenario.file(path, running)
+    active = path.read_bytes()
+    submit("cannot return while a Runtime attempt is active")
+    assert path.read_bytes() == active
+    path.write_bytes(before)
+
+    raw_review = Path(review["report"]["path"])
+    review_bytes = raw_review.read_bytes()
+    raw_review.write_bytes(review_bytes + b"changed")
+    submit("fingerprint changed")
+    assert path.read_bytes() == before
+    raw_review.write_bytes(review_bytes)
+
+    assert submit()["route"] == "Proposal"
+    returned = json.loads(path.read_bytes())
+    assert returned["status"] == "proposal" and "runtime" not in returned
+    archived = returned["runtime_history"][-1]
+    assert archived["steps"]["S1"] == stored["runtime"]["steps"]["S1"]
+    assert archived["return_decisions"][-1]["decision"] == decision
+    assert all(output.read_bytes() == content for output, content in outputs.items())
+    assert raw_review.read_bytes() == review_bytes
+
+
+@pytest.mark.parametrize("batch_id, user_spec_change", [(None, False), ("B01", False), ("B01", True)],
+                         ids=["legacy", "first-batch", "user-spec-change"])
+def test_return_to_proposal_rebind_requires_new_approval_and_preserves_history(scenario, batch_id, user_spec_change):
+    if user_spec_change:
+        evidence = scenario.return_step_receipt("Runtime")
+        state = json.loads(scenario.state.read_bytes())
+        review = state["runtime"]["steps"]["S1"][-1]["review"]
+        # Model an existing ledger written before step review timestamps were recorded.
+        del review["registered_at"]
+        scenario.file(scenario.state, state)
+        decision = json.loads(evidence.read_bytes())
+        scenario.file(evidence, {**decision, "route": "Proposal", "decision_type": "user_spec_change",
+                                 "review_sha256": review["receipt"]["sha256"]})
+        scenario.cli("runtime-return", "S1", "--evidence", evidence)
+        returned = json.loads(scenario.state.read_bytes())
+        assert returned["runtime_history"][-1]["steps"]["S1"][-1]["review"] == review
+    else:
+        returned = scenario.return_step("Proposal")
     plan = scenario.root / "specs/build_plan.md"
     task = scenario.root / "specs/tasks/T01.md"
     scenario.cli("transition", "--to", "building_incomplete", denied="proposal-rebind")
