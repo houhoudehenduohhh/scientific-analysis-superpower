@@ -1,5 +1,6 @@
 """Synthetic integration tests for approved functional-unit Git isolation."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,6 +9,7 @@ import shutil
 from pathlib import Path
 import subprocess
 import sys
+from threading import Barrier
 
 import pytest
 
@@ -136,7 +138,8 @@ def test_approved_siblings_have_independent_head_state_and_evidence(parent):
     assert denied.returncode != 0 and "outside" in denied.stderr
 
 
-def test_two_proposals_in_one_unit_use_separate_workspaces(parent):
+@pytest.mark.parametrize("parallel", [True, False], ids=["parallel", "serial"])
+def test_two_proposals_in_one_unit_use_separate_workspaces(parent, parallel):
     unit = parent / "single-unit"
     first_plan, first_task = write_proposal(
         unit, proposal_dir="specs/proposal-01-baseline", plan_name="build_plan_p01.md", batched=True,
@@ -151,6 +154,8 @@ def test_two_proposals_in_one_unit_use_separate_workspaces(parent):
 
     workspaces = []
     original_evidence = {}
+    first_state = unit / ".tmp/sdd" / first_plan.stem / "state.json"
+    linked = parent / "second-proposal"
     for plan, task, task_id in ((first_plan, first_task, "T01"), (second_plan, second_task, "T02")):
         state = unit / ".tmp/sdd" / plan.stem / "state.json"
         for result in (cli("verify-build-plan", state, "--artifact", plan),
@@ -164,12 +169,34 @@ def test_two_proposals_in_one_unit_use_separate_workspaces(parent):
             "batch_id": "B01", "approved_at": datetime.now(timezone.utc).isoformat(),
             "user_message_ref": f"approval-{task_id}",
         }))
-        initialized = cli("init", state, "--build-plan", plan, "--evidence", receipt)
+        checkout = unit
+        if plan == second_plan:
+            blocked = cli("init", state, "--build-plan", plan, "--evidence", receipt)
+            assert blocked.returncode != 0
+            assert "occupied by an unfinished Proposal" in blocked.stderr
+            assert "building/building_incomplete" in blocked.stderr
+            assert str(first_plan) in blocked.stderr and str(first_state) in blocked.stderr
+            assert not state.exists()
+            assert all(record.read_bytes() == content for record, content in original_evidence.items())
+            if parallel:
+                git(unit, "worktree", "add", "-b", "proposal-02", str(linked), "HEAD")
+                checkout = linked
+                state = checkout / ".tmp/sdd" / plan.stem / "state.json"
+                approval = json.loads(receipt.read_bytes())
+                file(receipt, json.dumps({**approval, "worktree_path": str(checkout)}))
+            else:
+                # Model a finished review cycle for this occupancy-only test.
+                completed = json.loads(first_state.read_bytes())
+                file(first_state, json.dumps({**completed, "phase": "runtime_finish", "status": "runtime_finished"}))
+                original_evidence[first_state] = first_state.read_bytes()
+        initialized = cli("init", state, "--build-plan", plan, "--evidence", receipt, "--worktree", checkout)
         assert initialized.returncode == 0, initialized.stderr
         bound_state = json.loads(state.read_text(encoding="utf-8"))
         assert Path(bound_state["refs"]["build_plan"]["path"]) == plan.resolve()
         assert bound_state["spec_approval"]["task_specs"] == {task_id: hash_file(task)}
-        resolved = cli("resolve-workspace", plan, task_id, "--evidence", task, "--worktree", unit)
+        assert bound_state["git"]["baseline_commit"] == git(unit, "rev-parse", "HEAD").stdout.strip()
+        assert Path(bound_state["git"]["worktree"]) == checkout
+        resolved = cli("resolve-workspace", plan, task_id, "--evidence", task, "--worktree", checkout)
         assert resolved.returncode == 0, resolved.stderr
         assert Path(resolved.stdout.strip()) == state.parent.resolve()
         workspaces.append(resolved.stdout.strip())
@@ -181,8 +208,46 @@ def test_two_proposals_in_one_unit_use_separate_workspaces(parent):
     resumed = cli("resolve-workspace", first_plan, "T01", "--evidence", first_task, "--worktree", unit)
     assert resumed.returncode == 0, resumed.stderr
     assert resumed.stdout.strip() == workspaces[0]
-    wrong_task = cli("resolve-workspace", second_plan, "T02", "--evidence", first_task, "--worktree", unit)
+    if parallel:
+        wrong_checkout = cli("resolve-workspace", second_plan, "--worktree", unit)
+        assert wrong_checkout.returncode != 0 and "already has an SDD state in another worktree" in wrong_checkout.stderr
+        assert str(Path(workspaces[1]) / "state.json") in wrong_checkout.stderr
+    second_checkout = linked if parallel else unit
+    wrong_task = cli("resolve-workspace", second_plan, "T02", "--evidence", first_task, "--worktree", second_checkout)
     assert wrong_task.returncode != 0 and "approved Task MD bytes" in wrong_task.stderr
+
+
+def test_concurrent_initialization_reserves_a_worktree_for_one_proposal(parent):
+    unit = parent / "single-unit"
+    requests = []
+    for number, task_id in (("01", "T01"), ("02", "T02")):
+        plan, task = write_proposal(unit, proposal_dir=f"specs/proposal-{number}-count",
+                                    plan_name=f"build_plan_p{number}.md", task_id=task_id, batched=True)
+        file(plan, plan.read_text(encoding="utf-8").replace("decision: pending", "decision: approved"))
+        file(task, task.read_text(encoding="utf-8").replace("approval_status: pending", "approval_status: approved"))
+        receipt = file(unit / f".tmp/approval-{number}.json", json.dumps({
+            "build_plan_sha256": hash_file(plan), "task_specs": {task_id: hash_file(task)},
+            "batch_id": "B01", "approved_at": datetime.now(timezone.utc).isoformat(),
+            "user_message_ref": f"approval-{task_id}",
+        }))
+        ledger = unit / ".tmp/sdd" / plan.stem / "state.json"
+        requests.append((ledger, plan, receipt))
+
+    prepared = cli("prepare-git", requests[0][1], "--evidence", requests[0][2])
+    assert prepared.returncode == 0, prepared.stderr
+    ready = Barrier(len(requests))
+
+    def initialize(request):
+        ledger, plan, receipt = request
+        ready.wait(timeout=10)
+        return cli("init", ledger, "--build-plan", plan, "--evidence", receipt)
+
+    with ThreadPoolExecutor(max_workers=len(requests)) as executor:
+        results = list(executor.map(initialize, requests))
+    assert sum(result.returncode == 0 for result in results) == 1
+    assert sum(ledger.is_file() for ledger, _, _ in requests) == 1
+    rejected = next(result for result in results if result.returncode)
+    assert "occupied by an unfinished Proposal" in rejected.stderr
 
 
 @pytest.mark.parametrize("nested_exists", [False, True])
