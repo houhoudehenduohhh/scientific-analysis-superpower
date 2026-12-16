@@ -489,6 +489,50 @@ def step_environment(step, code_files):
     return result
 
 
+def step_credentials(step, environment):
+    credentials = objects(step.get("credentials", {}), "step credential references")
+    occupied = {name.upper() for name in environment}
+    for name, purpose in credentials.items():
+        matches(name, r"[A-Z_][A-Z0-9_]*", "credential environment name")
+        require(name not in occupied, f"credential also appears in ordinary environment: {name}")
+        require(name not in LOADER_ENV_KEYS and name != "PATH" and not name.startswith(LOADER_ENV_PREFIXES),
+                f"loader environment variable is prohibited as a credential: {name}")
+        text(purpose, f"credential {name} purpose")
+    require(bool(credentials) == ("credential_probe" in step),
+            "credential references require a credential_probe and vice versa")
+    return credentials
+
+
+def credential_environment(credentials):
+    secrets = {}
+    for name in credentials:
+        value = os.environ.get(name)
+        require(value and value.strip(), f"required Runtime credential is unavailable: {name}")
+        secrets[name] = value
+    return secrets
+
+
+def probe_arguments(step, root, code_files):
+    arguments = {"{code:" + key + "}": code_files[key]["path"] for key in step.get("code_inputs", {})}
+    if step.get("config") is not None:
+        arguments["{config}"] = file_binding(root, step["config"])["path"]
+    return arguments
+
+
+def execute_step(command, root, timeout, environment, secrets, stdout, stderr):
+    if secrets:
+        # HTTP client diagnostics can encode a token in multiple ways. Keep
+        # raw output of credentialed processes out of files and exceptions.
+        stdout = stderr = subprocess.DEVNULL
+    try:
+        process = subprocess.run(command, cwd=root, timeout=timeout, env={**environment, **secrets},
+                                 stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, shell=False, check=False)
+        return process.returncode, None
+    except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        error = type(exc).__name__
+        return None, error if secrets else error + ": " + str(exc)
+
+
 def verified_contract(contract, state, *, previous_nodes=None, previous_steps=None):
     matches(contract.get("run_id"), ID, "run ID")
     root = Path(text(contract.get("code_root"), "code_root")).resolve(strict=True)
@@ -567,7 +611,17 @@ def verified_contract(contract, state, *, previous_nodes=None, previous_steps=No
         resources = objects(step.get("resources"), "step resources")
         timeout = resources.get("timeout_seconds")
         require(type(timeout) is int and timeout > 0, f"positive timeout_seconds required for {name}")
-        step_environment(step, code_files[name])
+        environment = step_environment(step, code_files[name])
+        if step_credentials(step, environment):
+            probe = step["credential_probe"]
+            require(isinstance(probe, list) and probe and all(isinstance(arg, str) and arg for arg in probe),
+                    f"credential_probe for {name} requires a nonempty argument list")
+            allowed = probe_arguments(step, root, code_files[name])
+            require(all(not (arg.startswith("{") and arg.endswith("}")) or arg in allowed for arg in probe),
+                    f"credential_probe for {name} may only reference config and code arguments")
+            probe_files = command_files(root, {**step, "command": [command[0], *probe]}, allowed, tracked)
+            require(all(code_files[name].get(key) == binding for key, binding in probe_files.items()),
+                    f"credential_probe for {name} must use the step's bound code")
     for node in nodes:
         require(any(step["node"] == node for step in steps.values()), f"no steps declared for node {node}")
     verify_plan_graph(plan, nodes, steps, state.get("spec_approval", {}).get("batch_id"))
@@ -1180,8 +1234,20 @@ class Runtime:
         if prior_runs and prior_runs[-1]["return_stage"] == "Building":
             require(contract["code_commit"] != prior_runs[-1]["contract"]["code_commit"],
                     "return to Building requires a newly audited HEAD")
-        for step, executable in executables.items():
-            verify_untracked_code(root, [*code_files[step].values(), executable], contract.get("python_environment"))
+        for name, executable in executables.items():
+            verify_untracked_code(root, [*code_files[name].values(), executable], contract.get("python_environment"))
+        for name, step in contract["steps"].items():
+            if not step.get("credentials"):
+                continue
+            environment = {**platform_environment(), **step_environment(step, code_files[name])}
+            secrets = credential_environment(step["credentials"])
+            arguments = probe_arguments(step, root, code_files[name])
+            command = [executables[name]["path"], *(arguments.get(arg, arg) for arg in step["credential_probe"])]
+            code, failure = execute_step(command, root, min(step["resources"]["timeout_seconds"], 30),
+                                         environment, secrets, subprocess.DEVNULL, subprocess.DEVNULL)
+            require(code == 0, f"Runtime credential probe failed for {name}: {failure or f'exit code {code}'}")
+            verify_code(root, contract["code_commit"])
+            verify_file(ref)
         return ref
 
     def initialize(self, args):
@@ -1197,6 +1263,8 @@ class Runtime:
         pinned = self.state.get("building_runtime_contract")
         require(pinned is None or contract_ref == pinned,
                 "runtime-init requires the Runtime contract file verified at Building Audit")
+        if any(step.get("credentials") for step in contract["steps"].values()):
+            require(pinned == contract_ref, "Runtime credentials require a verified Building Audit contract")
         verify_building_gate(self.state.get("building_gate"), self.state, root, contract["code_commit"])
         report = registered_building_audit_path(self.state, root, reports[0])
         require(report.suffix.lower() == ".md", "Building Audit report must be Markdown")
@@ -1514,6 +1582,10 @@ class Runtime:
         command = [arguments.get(arg, arg) for arg in step["command"]]
         require(Path(command[0]).resolve() == Path(executable["path"]), "approved executable path changed")
         command[0] = executable["path"]
+        environment = {**self.data["platform_environment"], **step_environment(step, code_files),
+                       "PYTHONNOUSERSITE": "1"}
+        credentials = step_credentials(step, environment)
+        secrets = credential_environment(credentials)
         start = {
             "run_id": self.run_id, "step_id": name, "node_id": node, "attempt": number, "actor": actor,
             "started_at": now(), "code_commit": self.contract["code_commit"], "cwd": str(self.root),
@@ -1523,14 +1595,15 @@ class Runtime:
             "task_id": step["task_id"], "task_spec_sha256": self.contract["task_specs"][step["task_id"]],
             "acs": step["acs"], "inputs": inputs, "config": config, "command": command,
             "resources": step["resources"], "executable": executable, "code_files": code_files,
-            "environment": {**self.data["platform_environment"], **step_environment(step, code_files),
-                            "PYTHONNOUSERSITE": "1"},
+            "environment": environment,
             "output_destinations": {key: str(value) for key, value in destinations.items()},
             "upstream_steps": dependencies,
             "upstream_audits": upstream_nodes, "retry": retry,
         }
         if python_environment:
             start["python_environment"] = python_environment
+        if credentials:
+            start["credential_names"] = sorted(credentials)
         log_dir.mkdir(parents=True, exist_ok=False)
         for target in destinations.values():
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1541,15 +1614,13 @@ class Runtime:
         stdout = log_dir / "stdout.log"
         stderr = log_dir / "stderr.log"
         tick = time.monotonic()
-        code, error = None, None
         with stdout.open("xb") as out, stderr.open("xb") as err:
-            try:
-                process = subprocess.run(command, cwd=self.root, timeout=step["resources"]["timeout_seconds"],
-                                         env=start["environment"], stdin=subprocess.DEVNULL,
-                                         stdout=out, stderr=err, shell=False, check=False)
-                code = process.returncode
-            except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-                error = type(exc).__name__ + ": " + str(exc)
+            if credentials:
+                notice = ("Process output omitted for credentialed step (" + ", ".join(sorted(credentials)) + ")\n")
+                for log in (out, err):
+                    log.write(notice.encode("ascii"))
+            code, error = execute_step(command, self.root, step["resources"]["timeout_seconds"],
+                                       environment, secrets, out, err)
         evidence_errors = []
         try:
             verify_code(self.root, start["code_commit"])

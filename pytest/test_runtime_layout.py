@@ -2,6 +2,7 @@
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -85,10 +86,12 @@ def test_publication_rolls_back_when_second_output_cannot_be_linked(tmp_path, mo
     assert all(binding(Path(output["path"])) == output for output in outputs.values())
 
 
-@pytest.mark.parametrize("reopen, historical_null, remote_recovery", [
-    (False, False, False), (True, False, False), (False, True, False), (True, False, True),
+@pytest.mark.parametrize("reopen, historical_null, remote_recovery, credentialed", [
+    (False, False, False, False), (True, False, False, False), (False, True, False, False),
+    (True, False, True, False), (False, False, False, True),
 ])
-def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, historical_null, remote_recovery):
+def test_structured_proposal_to_runtime_finish(proposal, tmp_path, monkeypatch, reopen, historical_null,
+                                               remote_recovery, credentialed):
     plan, task = proposal
     project = Scenario.__new__(Scenario)
     project.root = tmp_path
@@ -122,7 +125,18 @@ def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, histo
     base = git("rev-parse", "HEAD")
     project.cli("init", "--build-plan", plan, "--evidence", approval)
     project.cli("register-task", "T01", "--action", "resume_or_redispatch_implementer", "--evidence", task)
+    token = "valid-" + secrets.token_hex(16)
+    auth_code = (
+        "import os\n"
+        "if os.environ.get('SDD_TEST_OTHER_TOKEN'): sys.exit(8)\n"
+        "token = os.environ['SDD_TEST_API_TOKEN']\n"
+        "print(token, flush=True)\n"
+        "print(token, file=sys.stderr, flush=True)\n"
+        "if not token.startswith('valid-'): sys.exit(7)\n"
+        "if sys.argv[1:] == ['--check-auth']: sys.exit(0)\n"
+    )
     script = put("scripts/build/main.py", "from pathlib import Path\nimport sys\n"
+                 + (auth_code if credentialed else "")
                  + ("if 'r01' in Path(sys.argv[1]).parts: sys.exit(4)\n" if remote_recovery else "")
                  + "for name in sys.argv[1:]: Path(name).write_bytes(b'1\\n')\n")
     git("add", str(script))
@@ -146,6 +160,8 @@ def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, histo
             "node": "N01", "task_id": "T01", "acs": ["T01-AC01"], "needs": [], "inputs": [], "outputs": outputs,
             "command": [sys.executable, "scripts/build/main.py", *["{output:" + output + "}" for output in outputs]],
             "executable_sha256": fingerprint(Path(sys.executable)), "resources": {"timeout_seconds": 15},
+            **({"credentials": {"SDD_TEST_API_TOKEN": "Fixture service read access"},
+                "credential_probe": ["scripts/build/main.py", "--check-auth"]} if credentialed else {}),
         }},
     })
     building_fields = {"audit_id": "B001", "assessment": "PASS", "limitations": "[]"}
@@ -161,6 +177,30 @@ def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, histo
     })
     gate_data = json.loads(gate.read_text(encoding="utf-8"))
     before = project.state.read_bytes()
+    if credentialed:
+        registration = ("--to", "building_audit_gate", "--evidence", report, "--artifact", contract)
+        monkeypatch.setenv("SDD_TEST_OTHER_TOKEN", "not-declared")
+        contract_bytes = contract.read_bytes()
+        contract_data = json.loads(contract_bytes)
+        step = contract_data["steps"]["R01"]
+        for override, diagnostic in (
+            ({"credentials": {"PATH": "Reserved environment"}}, "prohibited as a credential"),
+            ({"environment": {"sdd_test_api_token": "ordinary"}}, "also appears in ordinary environment"),
+            ({"credential_probe": ["scripts/build/main.py", "{output:" + outputs[0] + "}"]},
+             "may only reference config and code arguments"),
+        ):
+            put(contract, contract_data | {"steps": {"R01": step | override}})
+            project.cli("transition", *registration, denied=diagnostic)
+            assert project.state.read_bytes() == before
+        contract.write_bytes(contract_bytes)
+        monkeypatch.delenv("SDD_TEST_API_TOKEN", raising=False)
+        project.cli("transition", *registration, denied="required Runtime credential is unavailable: SDD_TEST_API_TOKEN")
+        monkeypatch.setenv("SDD_TEST_API_TOKEN", "invalid-" + token)
+        failure = project.cli("transition", *registration, denied="credential probe failed for R01: exit code 7")
+        assert token not in failure.stderr and token not in failure.stdout
+        assert project.state.read_bytes() == before
+        assert not (runtime / "attempts").exists()
+        monkeypatch.setenv("SDD_TEST_API_TOKEN", token)
     project.cli("transition", "--to", "building_audit_gate", "--evidence", report,
                 denied="passing Building Audit requires a verified Runtime contract")
     assert project.state.read_bytes() == before
@@ -321,6 +361,15 @@ def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, histo
         }))
         return facts
 
+    if credentialed:
+        authorized = project.state.read_bytes()
+        monkeypatch.delenv("SDD_TEST_API_TOKEN")
+        project.cli("runtime-run", "R01", "--actor", "executor",
+                    denied="required Runtime credential is unavailable: SDD_TEST_API_TOKEN")
+        assert project.state.read_bytes() == authorized
+        assert not (runtime / "attempts").exists()
+        monkeypatch.setenv("SDD_TEST_API_TOKEN", token)
+
     failed = run_and_review("CHANGES_REQUIRED", "Runtime")
     if remote_recovery:
         assert failed["exit_code"] == 4 and not failed["outputs"]
@@ -379,6 +428,17 @@ def test_structured_proposal_to_runtime_finish(proposal, tmp_path, reopen, histo
                     "reason": "Synthetic retry", "changes": ["state"]})
         facts = run_and_review(extra=("--evidence", retry))
     assert not (tmp_path / "results").exists()
+
+    if credentialed:
+        assert facts["exit_code"] == 0
+        assert facts["credential_names"] == ["SDD_TEST_API_TOKEN"]
+        assert "SDD_TEST_API_TOKEN" not in facts["environment"]
+        for attempt in manifest()["steps"]["R01"]:
+            for log in attempt["facts"]["logs"].values():
+                assert b"output omitted" in Path(log["path"]).read_bytes()
+        for file in tmp_path.rglob("*"):
+            if file.is_file() and ".git" not in file.parts:
+                assert token.encode("ascii") not in file.read_bytes(), file
 
     def audit(scope, sequence):
         if scope == "N01":

@@ -97,6 +97,23 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 
 步骤使用获批的可执行文件绝对路径和 `executable_sha256`。配置可为空，提供时将路径和 SHA-256 写入 `config`。命令参数用独立的 `{input:输入ID}`、`{output:逻辑路径}`、`{output-dir:results/data}`、`{upstream:步骤ID:逻辑路径}` 等参数引用受绑定文件。需要调用外部或未跟踪的脚本时，显式列入 `code_inputs` 并绑定内容。运行所需的环境变量从 `environment` 声明。为保持代码来源一致，运行工作树中的未跟踪代码文件也须纳入绑定或移出运行工作树。已验证的项目内 Python 环境按下文登记。
 
+### API 凭据
+
+需要认证的步骤在合同的 `steps.<步骤 ID>` 中登记变量名、用途和一个只读的认证探针。例如：
+
+```json
+{
+  "credentials": {"API_TOKEN": "读取已批准服务的数据"},
+  "credential_probe": ["scripts/build/fetch.py", "--check-auth"]
+}
+```
+
+`credential_probe` 是正式步骤可执行文件之后的参数。探针使用步骤已绑定的代码、配置和运行环境，执行一次最小认证请求，只有认证成功才返回退出码 0。探针最多运行 30 秒，并受步骤超时的约束。登记通过的 Building Audit 前，Harness 必须通过所有已声明的探针。探针不得生成正式结果或发起批量请求。
+
+由执行者通过本机凭据管理器或交互输入，把令牌加载到**实际调用 Harness 的进程环境**中。合同、`environment`、命令参数、配置和报告只写凭据引用。Harness 每次启动前只读取步骤声明的变量，缺值时拒绝启动。普通环境项不得与凭据同名。
+
+带凭据的进程使用独立的子进程环境。Harness 丢弃其原始标准输出和错误输出，运行日志只记录凭据名称和输出被省略的事实。经审查的程序须避免把认证头、令牌、含令牌的 URL 或原始 HTTP 请求写进自有日志、结果和回执。可在结果中开放经过脱敏的状态、记录数和错误分类。
+
 ### 项目内 Python 虚拟环境
 
 功能单元或执行工作树根目录可保留 Git 忽略的 `.venv/`。使用本地复制的 Python 解释器，例如 `python -m venv --copies .venv`，并关闭系统 site-packages。安装和核对依赖后，运行 `python <Harness路径> <state.json> python-environment-fingerprint --artifact <.venv绝对路径>`。将返回的 JSON 作为 Runtime 合同的 `python_environment`，至少一个获批步骤的 `command[0]` 使用其中的 `executable`，继续按原规则登记该可执行文件的 `executable_sha256`。环境登记不替代步骤的运行授权。
