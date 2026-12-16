@@ -26,6 +26,17 @@ python skills/subagent-driven-development/scripts/sdd-harness.py verify-task-spe
 
 这两个命令校验模板结构。布局不合格时停止 Proposal 交接或任务派发，内容审查和用户批准仍按阶段规则处理。
 
+## Proposal 规格审查
+
+```text
+python <Harness路径> proposal-review <PLAN> [<当前批次 ID>]
+python <Harness路径> proposal-review <PLAN> [<当前批次 ID>] --evidence <review-result.json>
+```
+
+规格生成或实质修订后，调用第一条命令完成结构校验并取得下一步动作。分批计划传当前 `Bxx`，无分批计划省略该参数。Harness 返回 `dispatch_proposal_reviewer` 时，协调 Agent 本轮就按返回的提示词与推理强度派发独立 Reviewer 并等待结果。结果 JSON 含 `review_key`、实际 Reviewer 标识 `reviewer`、`verdict`、`blockers` 和 `questions`，用第二条命令登记。两组列表均为空时裁决为 `PASS`，否则为 `CHANGES_REQUIRED`。
+
+`revise_proposal` 表示继续修订或向用户澄清。只有 `present_spec_gate` 才向用户申请批准。回执保存在功能单元的 `.tmp/sdd/proposal-reviews/<计划名>/`，绑定 Build Plan、当前范围和所含 Task MD。已审规格填写批准状态、批准人和批准时间后仍可沿用原回执。规格实质变更后须重新审查。首次 `prepare-git`、`init` 和 `proposal-rebind` 均核验当前版本的审查通过回执和独立用户批准。
+
 ## 功能单元 Git 初始化
 
 Proposal 校验本轮 Build Plan 并呈现其中的 `功能单元 Git 根目录`。获批后，协调者在获批功能单元下按本轮计划保存批准记录，例如 `.tmp/sdd/build_plan_p02/spec-approval-01.json`。后续节点或修订使用新的回执文件。记录包含 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区）和 `user_message_ref`。分批计划还需写入当前获批范围的 `batch_id`。

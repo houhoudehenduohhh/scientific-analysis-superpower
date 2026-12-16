@@ -46,7 +46,7 @@ SDD 在当前建设范围内的任务全部完成后执行整体 Review。初审
 
 ## 用户门禁
 
-- **Spec Gate：**当前 Build Plan 和拟执行的 Task MD 通过格式校验和独立规格审查后，交由用户批准该版本。
+- **Spec Gate：**规格写完后立即用 Harness 的 `proposal-review` 完成结构校验，并按返回的动作派发独立 Reviewer。登记当前范围审查通过后才呈现规格并等待用户批准。
 - **Building Audit Gate：**当前报告为 `PASS` 或用户明确接受限制的 `PASS_WITH_NOTES`；`audit_user_decision=accepted`、`accepted_audit_id=audit_id`，且用户在看到本版审计摘要后的后续消息明确授权运行。代码提交、Spec、Plan 或受审 Task MD 变化时重审；受影响的旧授权失效。
 - **Runtime 节点门禁：**每个 Build Plan 验收节点的正式报告为 `PASS` 或用户明确接受限制的 `PASS_WITH_NOTES`；用户接受当前节点审计报告后，按 Harness 状态归档并进入后续节点或 Runtime Finish。同一批次内的后续步骤仍按各自的运行授权衔接。Harness 用审计编号和节点指纹绑定该裁决。自动步骤审查无需逐项人工批准。
 

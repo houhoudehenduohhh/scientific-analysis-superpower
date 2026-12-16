@@ -336,7 +336,7 @@ def main():
     # Accept the documented command-first form as well as the historical
     # STATE COMMAND form used by existing SDD workspaces.
     commands={"init", "status", "transition", "allowed", "verify", "verify-report", "verify-task-spec", "verify-build-plan", "register-task", "gate", "revise-building-audit", "proposal-rebind",
-              "prepare-git", "resolve-workspace", "python-environment-fingerprint"} | runtime_harness.COMMANDS
+              "prepare-git", "resolve-workspace", "python-environment-fingerprint", "proposal-review"} | runtime_harness.COMMANDS
     if len(sys.argv) > 2 and sys.argv[1] in commands:
         sys.argv[1], sys.argv[2] = sys.argv[2], sys.argv[1]
     ap = argparse.ArgumentParser()
@@ -390,6 +390,9 @@ def main():
             elif re.search(r"(?m)^- 主入口路径：", content) or not matching_historical_task(path, args.artifact):
                 sdd_layout.task_entry_paths(content)
             print(json.dumps(verify_task_spec_layout(args.artifact), ensure_ascii=True))
+            return
+        if args.action == "proposal-review":
+            print(json.dumps(proposal_review(path, args.value, args.evidence), ensure_ascii=True))
             return
         if args.action == "prepare-git":
             if args.worktree:
@@ -685,9 +688,47 @@ def archive_building_cycle(root, state, runtime):
     state.update(tasks={}, task_id=None, fix_round=0, evidence={})
 
 
+def proposal_review(plan_path, scope, evidence):
+    import runtime_harness as runtime
+    import sdd_layout
+    import sdd_proposal_review as review
+    import sdd_unit_git as unit_git
+
+    plan = evidence_record(plan_path)
+    verify_build_plan_layout(plan["path"])
+    unit = unit_git.plan_root(plan_path)
+    tasks, _ = sdd_layout.proposal_layout(plan["path"], validate_task=verify_task_spec_layout)
+    layout = sdd_layout.batch_plan(Path(plan["path"]).read_text(encoding="utf-8"))
+    if layout is None:
+        runtime.require(scope is None, "unscoped Proposal review takes no batch ID")
+    else:
+        runtime.require(scope in layout["batches"], "Proposal review requires a valid batch_id")
+        tasks = {key: tasks[key] for key in layout["batches"][scope]["tasks"]}
+    target, key, path = review.review_target(unit, plan["path"], tasks, scope)
+    if evidence:
+        raw, _ = runtime.read_json(evidence)
+        result = review.checked_review(raw, key)
+        write(path, result)
+    else:
+        result = review.current_review(path, key)
+    if result is None:
+        action = "dispatch_proposal_reviewer"
+    elif result["verdict"] == "PASS":
+        action = "present_spec_gate"
+    else:
+        action = "revise_proposal"
+    response = {"layout": "valid", "next_action": action, "review_key": key, "target": target, "review": result}
+    if action == "dispatch_proposal_reviewer":
+        response["reviewer_prompt"] = str(Path(__file__).resolve().parents[3]
+                                          / "templates/proposal-reviewer-prompt.md")
+        response["reasoning_effort"] = "medium"
+    return response
+
+
 def approved_build_plan(plan_path, approval_path, *, completed=()):
     import runtime_harness as runtime
     from sdd_layout import batch_plan, proposal_layout
+    import sdd_proposal_review as review
     import sdd_unit_git as unit_git
 
     runtime.require(approval_path, "Building requires Spec approval evidence")
@@ -703,6 +744,7 @@ def approved_build_plan(plan_path, approval_path, *, completed=()):
     runtime.require(approval.get("build_plan_sha256") == plan["sha256"],
                     "Spec approval Build Plan fingerprint differs")
     layout = batch_plan(content)
+    scope = None
     if layout is None:
         runtime.require(not completed and "batch_id" not in approval,
                         "Spec approval batch_id requires a batched Build Plan")
@@ -712,6 +754,7 @@ def approved_build_plan(plan_path, approval_path, *, completed=()):
                         "Build Plan must preserve the completed Building batches in order")
         batch = order[len(completed)]
         runtime.require(approval.get("batch_id") == batch, f"Spec approval requires eligible batch_id {batch}")
+        scope = batch
         declared_tasks = {key: declared_tasks[key] for key in layout["batches"][batch]["tasks"]}
     tasks = runtime.objects(approval.get("task_specs"), "Spec approval Task fingerprint mapping", nonempty=True)
     for task_id, sha256 in tasks.items():
@@ -723,6 +766,11 @@ def approved_build_plan(plan_path, approval_path, *, completed=()):
         runtime.markdown_field(task["path"].read_text(encoding="utf-8"), "approval_status", "approved")
     runtime.text(approval.get("user_message_ref"), "Spec approval user message reference")
     runtime.timestamp(approval.get("approved_at"))
+    _, key, path = review.review_target(unit, plan["path"], declared_tasks, scope)
+    result = review.current_review(path, key)
+    suffix = f" {scope}" if scope else ""
+    runtime.require(result and result["verdict"] == "PASS",
+                    f'current Spec requires a passing Proposal review. Run proposal-review "{plan["path"]}"{suffix}')
     return unit, plan, approval, receipt
 
 

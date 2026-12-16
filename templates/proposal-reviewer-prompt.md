@@ -21,3 +21,5 @@
 - **裁决。** 当前范围可据以实现和验收时返回 `PASS`。存在需要补齐或用户裁决的阻断项时返回 `CHANGES_REQUIRED`。
 
 复审从上次阻断项和本轮改动开始，核对受影响的 AC、上下游接口和用户裁决是否写入当前版本。
+
+同时返回 Harness 登记所需的字段 `review_key`、`verdict`、`blockers`、`questions`。原样回传派发消息中的 `review_key`，后两项用字符串数组逐条填写。协调 Agent 登记时补入本次派发实际返回的 `reviewer` 标识。

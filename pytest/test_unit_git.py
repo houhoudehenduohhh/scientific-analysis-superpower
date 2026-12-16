@@ -13,7 +13,7 @@ from threading import Barrier
 
 import pytest
 
-from test_proposal_paths import write_proposal
+from test_proposal_paths import proposal_review, register_fixture_review, replace, write_proposal
 
 
 REPO = Path(__file__).parents[1]
@@ -28,7 +28,13 @@ def git(root, *args, check=True):
     )
 
 
-def cli(*args, env=None):
+def cli(*args, env=None, spec_review_fixture=True):
+    if spec_review_fixture and "--evidence" in args:
+        receipt = args[args.index("--evidence") + 1]
+        if args[0] == "init" and "--build-plan" in args:
+            register_fixture_review(args[args.index("--build-plan") + 1], receipt)
+        elif args[0] == "prepare-git":
+            register_fixture_review(args[1], receipt)
     return subprocess.run(
         [sys.executable, str(HARNESS), *map(str, args)],
         capture_output=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8",
@@ -88,6 +94,70 @@ def parent(tmp_path):
     git(parent, "add", "parent.txt")
     git(parent, "commit", "--quiet", "-m", "parent baseline")
     return parent
+
+
+def test_proposal_review_controls_dispatch_and_building(parent):
+    unit = parent / "study"
+    plan, task, approval = plan_and_approval(unit)
+    replace(plan, "decision: approved", "decision: pending\n- approved_by:")
+    replace(task, "approval_status: approved", "approval_status: pending")
+    result = proposal_review(plan)
+    assert result.returncode == 0, result.stderr
+    dispatch = json.loads(result.stdout)
+    assert dispatch["next_action"] == "dispatch_proposal_reviewer"
+    assert dispatch["reasoning_effort"] == "medium"
+    assert Path(dispatch["reviewer_prompt"]).is_file()
+    assert list(dispatch["target"]["tasks"]) == ["T01"]
+
+    data = {
+        "review_key": dispatch["review_key"], "reviewer": "independent-reviewer",
+        "verdict": "PASS", "blockers": [], "questions": ["Which source version is eligible?"],
+    }
+    reply = file(unit / ".tmp/reviewer.json", json.dumps(data))
+    invalid = proposal_review(plan, "--evidence", reply)
+    assert invalid.returncode and "verdict must agree" in invalid.stderr
+    data["verdict"] = "CHANGES_REQUIRED"
+    file(reply, json.dumps(data))
+    result = proposal_review(plan, "--evidence", reply)
+    assert result.returncode == 0, result.stderr
+    recorded = json.loads(result.stdout)
+    assert recorded["next_action"] == "revise_proposal"
+    assert recorded["review"]["questions"] == data["questions"]
+
+    replace(plan, "decision: pending\n- approved_by:", "decision: approved")
+    replace(task, "approval_status: pending", "approval_status: approved")
+    denied = cli("prepare-git", plan, "--evidence", approval, spec_review_fixture=False)
+    assert denied.returncode and "passing Proposal review" in denied.stderr
+    denied = build(unit, plan, approval, spec_review_fixture=False)
+    assert denied.returncode and "passing Proposal review" in denied.stderr
+    assert not state_path(unit).exists()
+    assert not (unit / ".git").exists()
+
+    replace(plan, "decision: approved", "decision: pending\n- approved_by:")
+    replace(task, "approval_status: approved", "approval_status: pending")
+    replace(task, "## 上下游影响", "## 上下游影响\nUse the reviewed source release.")
+    data.update(verdict="PASS", questions=[])
+    file(reply, json.dumps(data))
+    stale = proposal_review(plan, "--evidence", reply)
+    assert stale.returncode and "does not match the current Spec version" in stale.stderr
+    dispatch = json.loads(proposal_review(plan).stdout)
+    assert dispatch["next_action"] == "dispatch_proposal_reviewer"
+    data["review_key"] = dispatch["review_key"]
+    file(reply, json.dumps(data))
+    result = proposal_review(plan, "--evidence", reply)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["next_action"] == "present_spec_gate"
+
+    denied = cli("init", state_path(unit), "--build-plan", plan, spec_review_fixture=False)
+    assert denied.returncode and "Spec approval evidence" in denied.stderr
+    replace(plan, "decision: pending\n- approved_by:", "decision: approved\n- approved_by: user")
+    replace(task, "approval_status: pending", "approval_status: approved")
+    receipt = json.loads(approval.read_text(encoding="utf-8"))
+    receipt.update(build_plan_sha256=hash_file(plan), task_specs={"T01": hash_file(task)})
+    file(approval, json.dumps(receipt))
+    result = build(unit, plan, approval, spec_review_fixture=False)
+    assert result.returncode == 0, result.stderr
+    assert state_path(unit).is_file()
 
 
 def test_proposal_reports_root_without_writing_state_or_git(parent):
