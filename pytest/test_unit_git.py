@@ -212,6 +212,15 @@ def test_two_proposals_in_one_unit_use_separate_workspaces(parent, parallel):
         wrong_checkout = cli("resolve-workspace", second_plan, "--worktree", unit)
         assert wrong_checkout.returncode != 0 and "already has an SDD state in another worktree" in wrong_checkout.stderr
         assert str(Path(workspaces[1]) / "state.json") in wrong_checkout.stderr
+        archive = Path(workspaces[1]) / "archive" / "smoke.py.txt"
+        valid_archive = cli("resolve-workspace", second_plan, "--worktree", linked, "--artifact", archive)
+        assert valid_archive.returncode == 0, valid_archive.stderr
+        assert Path(valid_archive.stdout.strip()) == archive.parent.parent
+        foreign_archive = unit / ".tmp/sdd" / second_plan.stem / "archive" / archive.name
+        rejected_archive = cli("resolve-workspace", second_plan, "--worktree", linked,
+                               "--artifact", foreign_archive)
+        assert rejected_archive.returncode != 0 and "SDD output is outside" in rejected_archive.stderr
+        assert not archive.parent.exists() and not foreign_archive.parent.exists()
     second_checkout = linked if parallel else unit
     wrong_task = cli("resolve-workspace", second_plan, "T02", "--evidence", first_task, "--worktree", second_checkout)
     assert wrong_task.returncode != 0 and "approved Task MD bytes" in wrong_task.stderr
