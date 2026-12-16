@@ -38,6 +38,8 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 
 先用 `git worktree list` 检查此计划是否已有初始化状态。已有状态时按原路径恢复。用户明确批准隔离工作树和完整绝对路径后，在 Spec 批准 JSON 中登记 `worktree_path`。如需建立基线，用 `prepare-git <PLAN> --evidence <批准记录.json>`，然后在该路径准备同仓库的 Git 工作树。将 `init` 的状态路径指向该工作树下的 `.tmp/sdd/<计划名>/state.json`。若传入 `--worktree`，必须与批准路径一致。Build Plan、Task MD 和批准记录仍使用功能单元中的原文件。
 
+同一个 worktree 一次只初始化一个未结束的 Proposal。若已有其他未结束账本，`init` 报告占用的计划、阶段和账本路径。并行 Proposal 各用获批的独立工作树。计划交付并达到 `runtime_finished` 后，同一工作树可用于后续串行执行。换窗口时使用 `resolve-workspace <PLAN> --worktree <WORKTREE>` 定位账本。在同一仓库选到另一棵工作树时，该命令会提示原账本路径。
+
 这里的 `<计划名>` 是本轮 Build Plan 去掉 `.md` 的文件名。前一轮已完成且新一轮的规格已获批准时，用新计划、新批准记录和对应状态路径调用 `init`。同一计划内的返工或批次交接按现有流程重新绑定。
 
 旧计划若已有 Harness 状态，且计划的路径和指纹与状态记录一致，可沿用原工作区续跑。首次初始化使用包含功能单元 Git 根目录的获批计划。

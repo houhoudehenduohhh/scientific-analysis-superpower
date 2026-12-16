@@ -9,6 +9,7 @@ import tempfile
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -116,8 +117,16 @@ class HarnessLock:
             self.handle.close()
             self.handle = None
 
-def lock(root):
-    return HarnessLock(root).acquire()
+def lock(root, *, wait_seconds=0):
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            return HarnessLock(root).acquire()
+        except SystemExit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.05, remaining))
 
 def write(path, value):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -403,6 +412,9 @@ def main():
             else:
                 worktree = unit_git.select_worktree(unit, unit_git.discover_worktree(requested))
                 bound_path = unit_git.state_path(worktree, plan["path"])
+                if not bound_path.is_file():
+                    unit_git.check_other_workspace(unit, worktree, plan["path"])
+                    raise ValueError(f"Harness state does not exist: {bound_path}")
                 bound_state = read(bound_path)
                 if not bound_state.get("git") or bound_state.get("refs", {}).get("build_plan") != plan:
                     raise ValueError("worktree workspace belongs to a different Build Plan or revision")
@@ -430,17 +442,14 @@ def main():
             unit, plan, approval, receipt = approved_build_plan(args.build_plan, args.evidence)
             worktree = unit_git.approved_worktree(unit, approval, args.worktree)
             path = unit_git.verify_state_location(path, worktree, plan["path"])
-            unit_git.check_other_workspace(unit, worktree, plan["path"])
-            if path.exists():
-                raise ValueError("state already exists")
             binding = unit_git.prepare(unit, worktree)
-            unit_git.initialize_workspace(path)
         elif path.is_file():
             existing = read(path)
             if existing.get("git"):
                 worktree = unit_git.verify_binding(existing, path)
                 if args.worktree and worktree != Path(args.worktree).resolve():
-                    raise ValueError("command worktree differs from the initialized functional-unit worktree")
+                    raise ValueError(f"command worktree differs from the initialized functional-unit worktree. "
+                                     f"Use {worktree} with state {path}")
             elif args.worktree:
                 raise ValueError("--worktree requires an initialized functional-unit Git binding")
         else:
@@ -449,10 +458,20 @@ def main():
         raise SystemExit(f"Invalid SDD workspace or approval: {exc}") from None
 
     if args.action == "init":
-        lockfile = lock(path.parent)
+        git_dir = Path(binding["common_dir"])
+        init_lock_path = git_dir / ".harness.lock"
+        if init_lock_path.resolve() != init_lock_path:
+            raise SystemExit(f"SDD initialization lock path is redirected: {init_lock_path}")
+        unit_git.reject_hardlink(init_lock_path)
+        init_lock = lock(git_dir, wait_seconds=5)
+        lockfile = None
         try:
-            if path.exists():
-                raise SystemExit("state already exists")
+            unit_git.check_other_workspace(unit, worktree, plan["path"])
+            if path.exists() or path.is_symlink():
+                raise ValueError(f"state already exists; resume {path}")
+            unit_git.check_worktree_occupancy(worktree, path)
+            unit_git.initialize_workspace(path)
+            lockfile = lock(path.parent)
             refs = {"build_plan": plan, "spec_approval": receipt}
             state = {"phase": "building", "status": "building_incomplete", "task_id": None,
                      "fix_round": 0, "tasks": {}, "evidence": {}, "refs": refs,
@@ -465,8 +484,12 @@ def main():
             write(root / "runtime" / "manifest.json", {"phase": "runtime", "status": "blocked", "authorized_nodes": [], "steps": {}, "milestone_audit": "blocked", "build_plan": refs.get("build_plan"), "building_manifest": "building/manifest.json"})
             sync_manifests(root, state)
             with (root / "events.jsonl").open("a", encoding="utf-8") as f: f.write(json.dumps({"action": "init", "timestamp": datetime.now(timezone.utc).isoformat()}) + "\n")
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise SystemExit(f"Invalid SDD workspace or approval: {exc}") from None
         finally:
-            lockfile.release()
+            if lockfile is not None:
+                lockfile.release()
+            init_lock.release()
         return
     lockfile=lock(path.parent)
     try:

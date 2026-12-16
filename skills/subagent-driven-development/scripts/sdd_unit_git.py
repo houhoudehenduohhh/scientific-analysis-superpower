@@ -1,5 +1,6 @@
 """Bind SDD execution to the Git root declared in an approved Build Plan."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -139,6 +140,34 @@ def check_other_workspace(unit, worktree, plan):
             existing = state_path(checkout, plan)
             if checkout != worktree and (existing.exists() or existing.is_symlink()):
                 raise ValueError(f"this plan already has an SDD state in another worktree; resume {existing}")
+
+
+def check_worktree_occupancy(worktree, requested_state):
+    conflicts = []
+    for ledger in sorted((worktree / ".tmp" / "sdd").glob("*/state.json")):
+        if ledger == requested_state:
+            continue
+        if ledger.resolve() != ledger or not ledger.is_file():
+            raise ValueError(f"cannot verify worktree occupancy at {ledger}")
+        reject_hardlink(ledger)
+        try:
+            state = json.loads(ledger.read_text(encoding="utf-8"))
+            status = state["status"]
+            if not isinstance(status, str) or not status:
+                raise ValueError("invalid status")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise ValueError(f"cannot verify worktree occupancy at {ledger}") from exc
+        if status == "runtime_finished":
+            continue
+        refs = state.get("refs")
+        plan = refs.get("build_plan") if isinstance(refs, dict) else None
+        plan_path = plan.get("path") if isinstance(plan, dict) else None
+        phase = state.get("phase") or "unknown"
+        conflicts.append(f"{plan_path or ledger.parent.name} ({phase}/{status}), state {ledger}")
+    if conflicts:
+        details = "\n".join(conflicts)
+        raise ValueError(f"worktree {worktree} is occupied by an unfinished Proposal. "
+                         f"Resume that Proposal or use a separately approved worktree:\n{details}")
 
 
 def prepare(unit, worktree):
