@@ -1,6 +1,6 @@
 # Proposal 阶段规则
 
-Proposal 只负责讨论研究目标、源数据、边界和算法方向，并生成当前版本的 Build Plan 与 Task MD。它不生成代码、不运行正式分析、不进行审计。
+Proposal 负责讨论研究目标、源数据、边界和算法方向，并起草和审查当前版本的 Build Plan 与 Task MD。代码实现与正式运行在各自门禁通过后开始。
 
 ## 输出
 
@@ -23,9 +23,11 @@ Build Plan 记录目标、源数据、算法概括、拟得到的输出、项目
 2. 与用户讨论目标、源数据、边界、算法方向和输出。
 3. 按模板生成或更新 Build Plan，在「目标与边界」写明 `功能单元 Git 根目录` 的绝对路径。若用户给的是上层目录，定位本轮实际开发的子目录。
 4. 按模板生成本轮 Task MD，并在 Build Plan 中索引。任务清单、Runtime 执行图和验收节点只登记本轮任务、步骤及节点。前轮 ID 用于追溯链接，跨轮产物在本轮作为输入说明。若承接前轮，在 Build Plan「目标与边界」汇总继承依据、本轮变化和重验范围。在关联 Task MD「上下游影响」链接具体的前轮 Proposal／Task、复用产物及对应验收记录，保留现有下游影响说明。复用前核对产物和验收状态，仍待验收的产物保持待验收。Building 收尾准备本轮 Runtime 合同时，把已验收并获准复用的前轮产物登记为合同输入，随合同一起接受 Building Audit。
-5. 运行 Harness 的 `verify-build-plan` 和带 `--build-plan BUILD_PLAN` 的 `verify-task-spec`。验明全部索引任务、AC、结构化路径和依赖图。按「阶段性验收节点」表划分批次时，保留后续批次的 Task Spec 草案，先提交当前批次的具体规格和整体路线。
+5. 运行 Harness 的 `verify-build-plan` 和带 `--build-plan BUILD_PLAN` 的 `verify-task-spec`。验明全部索引任务、AC、结构化路径和依赖图。按「阶段性验收节点」表划分批次时，细化当前批次的具体规格和整体路线，保留后续批次的 Task Spec 草案。
 6. 检查任务依赖、接口、AC 和 Runtime 步骤图无环。
-7. 呈现文件、版本编号、校验结果和将初始化或复用 Git 的绝对路径，等待用户批准。更换该路径属于计划实质变更，须重新批准。若同一功能单元的不同 Proposal 要并行进入 Building 或 Runtime，为每轮确认独立分支和工作树，将获批工作树的绝对路径登记为 `worktree_path`。草案阶段只规划执行位置。
+7. 按 [Proposal 规格审查提示词](../templates/proposal-reviewer-prompt.md) 派一名未参与起草的子 Agent。创建时省略 `model`，显式传入 `reasoning_effort: medium`。提供当前 Build Plan、本轮待批准 Task MD、版本及用户已确认的决定。Reviewer 只读检查规格能否指导实现和验收。
+8. 收到 `CHANGES_REQUIRED` 时，协调者按已明确的依据补齐规格，将待裁决的问题、选项和取舍放在对话前面。取得用户的细化指示后写回相关 Task MD、AC 或 Build Plan，重新做结构校验，再派 Reviewer 复审改动和受影响范围。
+9. 呈现文件、版本编号、结构校验结果、独立审查结论和将初始化或复用 Git 的绝对路径，等待用户批准。更换该路径属于计划实质变更，须重新批准。若同一功能单元的不同 Proposal 要并行进入 Building 或 Runtime，为每轮确认独立分支和工作树，将获批工作树的绝对路径登记为 `worktree_path`。草案阶段只规划执行位置。
 
 ## 路径及验收节点
 
@@ -37,7 +39,7 @@ Build Plan 记录目标、源数据、算法概括、拟得到的输出、项目
 
 ## 门禁
 
-只有当前 Build Plan 与本轮 Task MD 均通过 Harness 格式校验，并获得用户明确批准后，才能进入 Building。Proposal 期间只读检查仓库状态，Git 初始化留在 Building。
+当前 Build Plan 与本轮待批准 Task MD 须通过 Harness 格式校验和独立规格审查，再由用户批准该版本。审查结论随版本呈现在对话中。草案修改后按受影响范围复审。Proposal 期间只读检查仓库状态，Git 初始化留在 Building。
 
 ## Proposal 轮次与修订
 
