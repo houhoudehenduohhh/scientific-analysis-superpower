@@ -133,7 +133,7 @@ def test_proposal_review_controls_dispatch_and_building(parent):
     assert not state_path(unit).exists()
     assert not (unit / ".git").exists()
 
-    replace(plan, "decision: approved", "decision: pending\n- approved_by:")
+    replace(plan, "decision: approved", "decision: pending")
     replace(task, "approval_status: approved", "approval_status: pending")
     replace(task, "## 上下游影响", "## 上下游影响\nUse the reviewed source release.")
     data.update(verdict="PASS", questions=[])
@@ -150,11 +150,22 @@ def test_proposal_review_controls_dispatch_and_building(parent):
 
     denied = cli("init", state_path(unit), "--build-plan", plan, spec_review_fixture=False)
     assert denied.returncode and "Spec approval evidence" in denied.stderr
-    replace(plan, "decision: pending\n- approved_by:", "decision: approved\n- approved_by: user")
-    replace(task, "approval_status: pending", "approval_status: approved")
     receipt = json.loads(approval.read_text(encoding="utf-8"))
+    approved_at = receipt["approved_at"]
+    replace(plan, "decision: pending",
+            f"decision: approved\n- approved_by: user\n- approved_at: {approved_at}")
+    replace(task, "approval_status: pending",
+            f"approval_status: approved\n- 批准版本：1\n- approved_by：user\n- approved_at：{approved_at}")
+    result = proposal_review(plan)
+    assert result.returncode == 0, result.stderr
+    reviewed = json.loads(result.stdout)
+    assert reviewed["review_key"] == dispatch["review_key"]
+    assert reviewed["next_action"] == "present_spec_gate"
+
     receipt.update(build_plan_sha256=hash_file(plan), task_specs={"T01": hash_file(task)})
     file(approval, json.dumps(receipt))
+    prepared = cli("prepare-git", plan, "--evidence", approval, spec_review_fixture=False)
+    assert prepared.returncode == 0, prepared.stderr
     result = build(unit, plan, approval, spec_review_fixture=False)
     assert result.returncode == 0, result.stderr
     assert state_path(unit).is_file()

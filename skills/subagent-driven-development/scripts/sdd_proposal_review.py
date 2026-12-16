@@ -8,15 +8,19 @@ import runtime_harness as runtime
 import sdd_unit_git as unit_git
 
 
-def reviewed_fingerprint(path, section, fields):
+def reviewed_fingerprint(path, section, status_field, *, optional_fields=("approved_by", "approved_at")):
     content = Path(path).read_text(encoding="utf-8")
     heading = re.search(r"(?m)^## " + re.escape(section) + r"[ \t]*$", content)
     runtime.require(heading, f"missing approval section in {path}")
     start = heading.end()
     next_heading = re.search(r"(?m)^## ", content[start:])
     end = start + next_heading.start() if next_heading else len(content)
-    approval_fields = r"(?m)^(- (?:" + "|".join(map(re.escape, fields)) + r")[ \t]*[:：])[^\n]*$"
-    approval = re.sub(approval_fields, r"\1", content[start:end])
+    # Consume the preceding newline so inserting an optional field leaves the same section content.
+    optional_labels = "|".join(map(re.escape, optional_fields))
+    optional_line = r"\n[ \t]*(?:-[ \t]+)?`?(?:" + optional_labels + r")`?[ \t]*[:：][^\n]*"
+    approval = re.sub(optional_line, "", content[start:end])
+    status_line = r"(?m)^(- " + re.escape(status_field) + r"[ \t]*[:：])[^\n]*$"
+    approval = re.sub(status_line, r"\1", approval)
     return hashlib.sha256((content[:start] + approval + content[end:]).encode("utf-8")).hexdigest()
 
 
@@ -24,12 +28,12 @@ def review_target(unit, plan_path, tasks, scope):
     plan_path = Path(plan_path)
     target = {
         "build_plan": str(plan_path),
-        "build_plan_sha256": reviewed_fingerprint(plan_path, "批准", ("decision", "approved_by", "approved_at")),
+        "build_plan_sha256": reviewed_fingerprint(plan_path, "批准", "decision"),
         "tasks": {
             task_id: {
                 "path": str(task["path"]),
-                "sha256": reviewed_fingerprint(task["path"], "审批引用",
-                                               ("approval_status", "approved_by", "approved_at", "批准版本")),
+                "sha256": reviewed_fingerprint(task["path"], "审批引用", "approval_status",
+                                               optional_fields=("approved_by", "approved_at", "批准版本")),
             }
             for task_id, task in sorted(tasks.items())
         },
