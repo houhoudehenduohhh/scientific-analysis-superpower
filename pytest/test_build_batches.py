@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from test_proposal_paths import AUDIT_ROW, ENTRY, OUTPUT, replace, write_proposal
+from test_proposal_paths import AUDIT_ROW, ENTRY, OUTPUT, proposal_review, replace, write_proposal
 from test_runtime_harness import AUDIT_TEMPLATE, Scenario, TEMPLATES, fingerprint
 from test_unit_git import git, state_path
 
@@ -248,6 +248,11 @@ def test_historical_code_rejects_mismatched_and_untracked_evidence(tmp_path, mon
 @pytest.mark.parametrize("shared_entry", [False, True], ids=["separate-entries", "explicit-shared-entry"])
 def test_two_batches_use_separate_gates_and_finalize_all_accepted_results(tmp_path, shared_entry):
     case = BatchedScenario(tmp_path, shared_entry=shared_entry)
+    first_review = json.loads(proposal_review(case.plan, "B01").stdout)
+    later_review = json.loads(proposal_review(case.plan, "B02").stdout)
+    assert list(first_review["target"]["tasks"]) == ["T01"]
+    assert list(later_review["target"]["tasks"]) == ["T02"]
+    assert first_review["review_key"] != later_review["review_key"]
     premature = case.approval("B02", "T02")
     case.cli("init", "--build-plan", case.plan, "--evidence", premature, denied="eligible batch_id B01")
     case.cli("init", "--build-plan", case.plan, "--evidence", case.approval("B01", "T01", "T02"),

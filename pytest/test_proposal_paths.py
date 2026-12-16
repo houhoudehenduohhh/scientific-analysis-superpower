@@ -95,6 +95,33 @@ def verify(plan, task=None):
                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
 
+def proposal_review(plan, *args):
+    return subprocess.run([sys.executable, str(HARNESS), "proposal-review", str(plan), *map(str, args)],
+                          capture_output=True, text=True, encoding="utf-8",
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
+
+def register_fixture_review(plan, approval_path):
+    approval_file = Path(approval_path)
+    if not approval_file.is_file():
+        return
+    approval = json.loads(approval_file.read_text(encoding="utf-8"))
+    scope = approval.get("batch_id")
+    args = [scope] if scope else []
+    result = proposal_review(plan, *args)
+    # Invalid plans and invalid approval scopes are intentional in some tests.
+    if result.returncode or json.loads(result.stdout)["next_action"] != "dispatch_proposal_reviewer":
+        return
+    key = json.loads(result.stdout)["review_key"]
+    evidence = approval_file.with_name(f"fixture-review-{key}.json")
+    evidence.write_text(json.dumps({
+        "review_key": key, "reviewer": "fixture-independent-reviewer", "verdict": "PASS",
+        "blockers": [], "questions": [],
+    }), encoding="utf-8")
+    result = proposal_review(plan, *args, "--evidence", evidence)
+    assert result.returncode == 0, result.stderr
+
+
 def replace(path, old, new):
     path.write_text(path.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
 
@@ -126,7 +153,7 @@ def test_canonical_plan_rejects_unsafe_entry(proposal, path):
 def test_canonical_plan_rejects_task_path_mismatch(proposal):
     plan, task = proposal
     replace(task, "scripts/build/main.py", "scripts/build/other.py")
-    for result in (verify(plan), verify(plan, task)):
+    for result in (verify(plan), verify(plan, task), proposal_review(plan)):
         assert result.returncode and "main entry declaration differs" in result.stderr
 
 

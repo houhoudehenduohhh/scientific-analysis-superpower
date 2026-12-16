@@ -190,7 +190,12 @@ class Scenario:
         path.write_text(value if isinstance(value, str) else json.dumps(value), encoding="utf-8")
         return path
 
-    def cli(self, command, *args, denied=None):
+    def cli(self, command, *args, denied=None, spec_review_fixture=True):
+        if (spec_review_fixture and command in {"init", "proposal-rebind"}
+                and "--build-plan" in args and "--evidence" in args):
+            from test_proposal_paths import register_fixture_review
+
+            register_fixture_review(args[args.index("--build-plan") + 1], args[args.index("--evidence") + 1])
         result = subprocess.run([sys.executable, str(HARNESS), str(self.state), command, *map(str, args)],
                                 capture_output=True, encoding="utf-8",
                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"})
@@ -1093,7 +1098,14 @@ def test_return_to_proposal_rebind_requires_new_approval_and_preserves_history(s
     }
     if batch_id:
         approval["batch_id"] = batch_id
-    evidence = scenario.file(".tmp/revised-spec-approval.json", approval)
+    evidence = scenario.file(".tmp/revised-spec-approval.json", {
+        **approval, "user_message_ref": "user-approves-revised-scope",
+    })
+    previous_state = scenario.state.read_bytes()
+    scenario.cli("proposal-rebind", "--build-plan", plan, "--evidence", evidence,
+                 denied="passing Proposal review", spec_review_fixture=False)
+    assert scenario.state.read_bytes() == previous_state
+    scenario.file(".tmp/revised-spec-approval.json", approval)
     scenario.cli("proposal-rebind", "--build-plan", plan, "--evidence", evidence, denied="fresh Spec approval")
     if batch_id:
         legacy_auth = returned["runtime_history"][0]["authorizations"][0]["approval"]
