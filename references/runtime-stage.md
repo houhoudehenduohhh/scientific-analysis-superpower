@@ -35,6 +35,8 @@ assert no_unreviewed_upstream_output_is_used
 
 若派发 Runtime 执行子 Agent，在创建工具参数中省略 `model` 以继承当前对话模型，并显式传入 `reasoning_effort: low`。
 
+需要 API 认证的步骤按[合同凭据字段](sdd-harness.md#api-凭据)从实际调用 Harness 的进程环境读取令牌。执行前确认凭据已加载，并保留正式 Audit 裁决与逐步授权。
+
 按批准的 Build Plan **Runtime 步骤图**执行，不把 Build Task 编号当作运行顺序。一个 Build Task 可对应发布、计算、回收等多个步骤；同一验收节点内，已满足前置条件且写入互不冲突的步骤可并行。只运行用户本次授权的节点和步骤；接受上游节点不自动扩大授权。每步完成后按 [自动步骤审查](../templates/runtime-task-reviewer-prompt.md)由未执行该步的 Reviewer 检查，审查通过才解锁其依赖步骤。
 
 旧版已批准 Build Plan 若没有步骤图和验收节点，先在 Proposal 补齐并让用户批准受影响的计划；不得由 Agent 事后自定审计节点或把“运行至 Task N”直接解释成最终完成。
