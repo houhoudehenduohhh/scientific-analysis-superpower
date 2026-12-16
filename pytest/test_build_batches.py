@@ -245,6 +245,45 @@ def test_historical_code_rejects_mismatched_and_untracked_evidence(tmp_path, mon
         verify_completed_code({**old, "path": str(untracked)}, tmp_path, commit)
 
 
+def test_early_finish_cancels_later_batch_and_releases_worktree(tmp_path):
+    case = BatchedScenario(tmp_path)
+    case.cli("init", "--build-plan", case.plan, "--evidence", case.approval("B01", "T01"))
+    case.build("B01", "T01")
+    case.authorize_steps("R01", "R02")
+    attempt = case.run_and_review("R01")
+    decision = {
+        "contract_sha256": case.building["contract_sha256"],
+        "cancelled_steps": ["R02"], "cancelled_scopes": ["B02"],
+        "passed_steps": {"R01": attempt["step_run_hash"]},
+        "decided_at": now(), "user_message_ref": "user-close-node-plan", "reason": "The pilot suffices.",
+    }
+    case.cli("runtime-close-scope", "--evidence", case.attachment("close", {**decision, "cancelled_scopes": []}),
+             denied="all later execution scopes")
+    case.cli("runtime-close-scope", "--evidence", case.attachment("close", decision))
+    scope = case.cli("runtime-scope", "N01")
+    assert list(scope["steps"]) == ["R01"]
+    assert case.cli("runtime-status")["early_finish"]["cancelled_nodes"] == ["N02"]
+    case.accept_scope("N01", case.audit_scope("N01"))
+    assert case.cli("runtime-status")["status"] == "runtime_finish_pending"
+    case.cli("runtime-next-batch", denied="locks Runtime execution")
+    finish = case.file("reports/finish-pilot.md", "## 阶段性结果\nR01 已验收。\n## 结果局限\nR02、N02 和 B02 已取消。\n")
+    result = case.cli("runtime-finish", "--artifact", finish)
+    assert list(result["result_manifest"]) == ["R01"]
+    published = result["result_manifest"]["R01"]["results/data/region/status.csv"]
+    assert Path(published["path"]).read_text(encoding="utf-8") == "synthetic!"
+    next_plan, task = write_proposal(tmp_path, proposal_dir="specs/proposal-02-next", plan_name="build_plan_p02.md")
+    replace(next_plan, "decision: pending", "decision: approved")
+    replace(task, "approval_status: pending", "approval_status: approved")
+    approval = case.file(".tmp/approval-next.json", {
+        "build_plan_sha256": fingerprint(next_plan), "task_specs": {"T01": fingerprint(task)},
+        "approved_at": now(), "user_message_ref": "user-spec-next",
+    })
+    scenario = Scenario.__new__(Scenario)
+    scenario.state = tmp_path / ".tmp/sdd/build_plan_p02/state.json"
+    scenario.cli("init", "--build-plan", next_plan, "--evidence", approval)
+    assert scenario.state.is_file()
+
+
 @pytest.mark.parametrize("shared_entry", [False, True], ids=["separate-entries", "explicit-shared-entry"])
 def test_two_batches_use_separate_gates_and_finalize_all_accepted_results(tmp_path, shared_entry):
     case = BatchedScenario(tmp_path, shared_entry=shared_entry)

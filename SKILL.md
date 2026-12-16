@@ -36,6 +36,7 @@ Task Review 返回 `CHANGES_REQUIRED` 或存在 Critical/Important finding 时�
 | 任务均完成，但当前提交尚无 Building Audit；或代码修复后旧报告已失效 | **Building Audit** → [SDD 最终 Review](skills/subagent-driven-development/references/final-review.md) → [Building Auditor Prompt](templates/building-auditor-prompt.md)；使用 [Building Audit 模板](templates/building-audit-report.md) | 先完成整体审查及最多一次实现缺陷修复与复审。计划正式运行时，按拟运行环境核实并审查 Runtime 合同，再将正式报告与合同登记到同一门禁；**停在 Building Audit Gate**，等用户看过对话中的审查结论、限制和报告入口后明确接受并授权运行。已完成的任务不重新派发。 |
 | 当前 Building Audit 已生成，但用户尚未接受或尚未在看到对话审计摘要后授权运行 | **Building Audit Gate 等待** → 呈现问题、限制与 `audit_id`；按用户裁决返回 Proposal/Building 或进入 Runtime | 不修复后自行放行，不重用其他版本的审计。 |
 | Building Audit 已接受，且本次节点／步骤已获授权；该节点步骤尚未全通过 | **Runtime 步骤循环** → [运行规则](references/runtime-stage.md)、[事实记录](templates/runtime-report.md) 与 [自动步骤审查](templates/runtime-task-reviewer-prompt.md) | 按批准的无环步骤图执行、独立审查及最多五轮运行条件修复；未通过的步骤不解锁下游。需改代码或科学方案时分别返回 Building／Proposal。 |
+| 已有独立步骤审查通过的成果，用户决定取消尚未启动的范围 | **Runtime 提前结案** → [裁决与验收](references/runtime-stage.md#提前结案) | 登记 `runtime-close-scope`，对保留节点做独立审计与用户验收，然后交付并关闭本轮账本。 |
 | 当前节点步骤均通过，尚无该节点正式审计 | **节点 Runtime Audit** → [审查规则](references/runtime-audit.md)、[独立 Reviewer](templates/runtime-auditor-prompt.md) 与 [报告模板](templates/runtime-audit-report.md) | 整体初审、最多一次允许范围内集中修复及复审后形成绑定节点 `run_hash` 的正式报告，在对话展示主要结果、结论及限制；**停在节点用户门禁**。 |
 | 当前节点正式审计已生成，用户尚未接受当前节点报告 | **节点门禁等待** → 呈现节点完成与未验证范围，按用户裁决路由 | 不自动推进依赖节点，不扩大原运行授权。 |
 | 前置节点已接受，但下一节点未在用户授权范围内 | **运行授权等待** → 呈现已接受节点、下一节点及所需运行范围 | 不启动新节点；接受旧审计不能替代新的运行授权。 |

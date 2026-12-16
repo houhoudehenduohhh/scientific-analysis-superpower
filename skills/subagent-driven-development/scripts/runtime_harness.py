@@ -18,6 +18,7 @@ COMMANDS = {
     "runtime-init", "runtime-authorize", "runtime-run", "runtime-review", "runtime-review-recovered",
     "runtime-report", "runtime-scope", "runtime-audit", "runtime-accept", "runtime-audit-repair",
     "runtime-return", "runtime-interrupt", "runtime-finish", "runtime-status", "runtime-next-batch",
+    "runtime-close-scope",
 }
 PASS = {"PASS", "PASS_WITH_NOTES"}
 FAIL = {"CHANGES_REQUIRED", "BLOCKED"}
@@ -48,6 +49,8 @@ def runtime_message_refs(run, *, include_building_acceptance=True):
         refs.add(binding["acceptance_ref"])
     refs.update(entry["approval"]["user_message_ref"] for entry in run["authorizations"])
     refs.update(entry["decision"]["user_message_ref"] for entry in run["return_decisions"])
+    if run.get("early_finish"):
+        refs.add(run["early_finish"]["decision"]["user_message_ref"])
     refs.update(audit["acceptance"]["user_message_ref"]
                 for audit in [*run["audits"].values(), *run["archived_audits"]]
                 if audit.get("acceptance"))
@@ -1793,6 +1796,56 @@ class Runtime:
         self.save(args.action)
         return {"step_id": name, **record}
 
+    def close_scope(self, args):
+        from sdd_layout import batch_plan
+
+        require(not args.value and not args.artifact, "runtime-close-scope takes only --evidence")
+        decision, receipt = self.read_attachment(args.evidence)
+        require(decision.get("contract_sha256") == self.data["contract_ref"]["sha256"],
+                "early finish must bind the current Runtime contract")
+        text(decision.get("reason"), "early finish reason")
+        decided_at = timestamp(decision.get("decided_at"))
+        user_ref = text(decision.get("user_message_ref"), "early finish user message reference")
+        used = runtime_message_refs(self.data)
+        for prior in self.state.get("runtime_history", []):
+            used.update(runtime_message_refs(prior))
+        require(user_ref not in used, "early finish requires a separate user decision")
+
+        attempts = self.data["steps"]
+        require(not self.data["reopen"], "early finish requires no reopened Runtime steps")
+        unstarted = {step for step, runs in attempts.items() if not runs}
+        cancelled = names(decision.get("cancelled_steps"), "cancelled Runtime steps")
+        require(set(cancelled) == unstarted, "early finish must name exactly the unstarted Runtime steps")
+        later = []
+        current = self.data.get("batch_id")
+        if current is not None:
+            layout = batch_plan(Path(self.state["refs"]["build_plan"]["path"]).read_text(encoding="utf-8"))
+            order = list(layout["batches"])
+            later = order[order.index(current) + 1:]
+        require(set(names(decision.get("cancelled_scopes"), "cancelled later execution scopes")) == set(later),
+                "early finish must name all later execution scopes")
+        require(cancelled or later, "early finish requires unstarted work to cancel")
+
+        retained = set(attempts) - unstarted
+        require(retained, "early finish requires an independently reviewed Runtime result")
+        cancelled_nodes = set(self.nodes) - {self.steps[step]["node"] for step in retained}
+        for step in sorted(retained):
+            self.passed_step(step)
+            attempt = attempts[step][-1]
+            review = effective_review(attempt)
+            require(decided_at > timestamp(review.get("registered_at", attempt["facts"]["finished_at"])),
+                    "early finish decision must follow the retained step reviews")
+            require(not unstarted.intersection(self.steps[step]["needs"])
+                    and not cancelled_nodes.intersection(self.nodes[self.steps[step]["node"]]["needs"]),
+                    f"early finish cannot cancel a prerequisite of retained step {step}")
+        require(decision.get("passed_steps") == {
+            step: effective_facts(attempts[step][-1])["step_run_hash"] for step in retained
+        }, "early finish must bind the retained passing Runtime attempts")
+        self.data["early_finish"] = {"decision": decision, "receipt": receipt,
+                                     "cancelled_nodes": sorted(cancelled_nodes)}
+        self.save("runtime-close-scope")
+        return {"status": project(self.data), **self.data["early_finish"]}
+
     def scope(self, name):
         if name in self.scopes:
             return self.scopes[name]
@@ -1804,20 +1857,32 @@ class Runtime:
             "build_plan_sha256": self.contract["build_plan_sha256"],
             "task_specs": self.contract["task_specs"], "contract_sha256": self.data["contract_ref"]["sha256"],
         }
+        early = self.data.get("early_finish")
+        cancelled_steps = set(early["decision"]["cancelled_steps"]) if early else set()
+        if early:
+            verify_file(early["receipt"])
         if name == "final_chain":
-            require(not self.data.get("next_batch"), "Runtime Finish requires all Building batches")
+            require(early or not self.data.get("next_batch"), "Runtime Finish requires all Building batches")
+            if early:
+                scope["early_finish"] = early
             scope["nodes"] = [{"node_id": node, **self.accepted_node(node)}
-                              for node in [*self.previous_nodes, *self.data["node_order"]]]
+                              for node in [*self.previous_nodes, *delivery_nodes(self.data)]]
             scope["outputs"] = {}
             for step, producer in [*self.previous_steps.items(), *((step, self) for step in self.data["step_order"])]:
-                scope["outputs"][step] = producer.effective_outputs(producer.passed_step(step))
+                if producer is not self or step not in cancelled_steps:
+                    scope["outputs"][step] = producer.effective_outputs(producer.passed_step(step))
         else:
             require(name in self.nodes, "unknown Runtime Audit scope")
+            require(name in delivery_nodes(self.data), "cancelled Runtime node has no acceptance scope")
             scope["node_id"] = name
+            node_cancellations = sorted(step for step in cancelled_steps if self.steps[step]["node"] == name)
+            if node_cancellations:
+                scope["cancelled_steps"] = node_cancellations
+                scope["cancellation_receipt"] = early["receipt"]
             scope["upstream_audits"] = {node: self.accepted_node(node) for node in self.nodes[name]["needs"]}
             scope["steps"] = {}
             for step in self.data["step_order"]:
-                if self.steps[step]["node"] != name:
+                if self.steps[step]["node"] != name or step in cancelled_steps:
                     continue
                 self.passed_step(step)
                 attempts = self.data["steps"][step]
@@ -1922,6 +1987,8 @@ class Runtime:
         user_message = text(acceptance.get("user_message_ref"), "user acceptance message reference")
         require_fresh_batch_message_ref(self.state, self.data.get("batch_id"), user_message,
                                         "Runtime Audit acceptance")
+        require(user_message != self.data.get("early_finish", {}).get("decision", {}).get("user_message_ref"),
+                "Runtime Audit acceptance must be separate from the early finish decision")
         require(all(user_message != item.get("acceptance", {}).get("user_message_ref")
                     for item in [*self.data["audits"].values(), *self.data["archived_audits"]]),
                 "each Runtime Audit requires its own user decision")
@@ -2217,6 +2284,8 @@ class Runtime:
         decision, receipt = self.read_attachment(args.evidence)
         route = decision.get("route")
         require(route in ROUTES, "invalid return route")
+        require(not self.data.get("early_finish") or route != "Runtime",
+                "early finish locks Runtime execution; return to Building or Proposal to change scope")
         text(decision.get("reason"), "return reason")
         user_message = text(decision.get("user_message_ref"), "separate user decision message reference")
         require_fresh_batch_message_ref(self.state, self.data.get("batch_id"), user_message,
@@ -2332,11 +2401,18 @@ class Runtime:
         first, second = [index for index, _ in headings]
         require(any(line.strip() for line in lines[first + 1:second]) and any(line.strip() for line in lines[second + 1:]),
                 "Runtime Finish sections require a result and its limitations")
+        early = scope.get("early_finish")
+        if early:
+            decision = early["decision"]
+            omitted = {*decision["cancelled_steps"], *decision["cancelled_scopes"], *early["cancelled_nodes"]}
+            mentioned = set(re.findall(r"[A-Za-z0-9_-]+", " ".join(lines[second + 1:])))
+            require(omitted <= mentioned, "Runtime Finish limitations must list the cancelled steps and scopes")
         result = {
             "run_id": self.run_id, "chain_hash": scope["scope_hash"],
+            **({"early_finish": early} if early else {}),
             "node_audits": scope["nodes"], "result_manifest": scope["outputs"],
             "limitations": {**{node: run.data["audits"][node]["limitations"] for node, run in self.previous_nodes.items()},
-                            **{node: self.data["audits"][node]["limitations"] for node in self.data["node_order"]}},
+                            **{node: self.data["audits"][node]["limitations"] for node in delivery_nodes(self.data)}},
         }
         legacy_audit = self.data["audits"].get("final_chain", {})
         if legacy_audit.get("acceptance"):
@@ -2355,6 +2431,12 @@ def dispatch(args, state, save, verify_report_layout, *, state_path=None):
     try:
         if args.action != "runtime-status":
             runtime.verify_completed_batches()
+        if runtime.data and runtime.data.get("early_finish"):
+            require(args.action in {"runtime-status", "runtime-scope", "runtime-report", "runtime-audit",
+                                    "runtime-accept", "runtime-return", "runtime-finish"},
+                    "early finish locks Runtime execution and advancement")
+            if runtime.data.get("finish"):
+                require(args.action in {"runtime-status", "runtime-scope"}, "early Runtime Finish already recorded")
         if args.action == "runtime-init":
             return runtime.initialize(args)
         require(runtime.data, "Runtime has not been initialized")
@@ -2363,6 +2445,7 @@ def dispatch(args, state, save, verify_report_layout, *, state_path=None):
         require(args.value != "final_chain" or args.action == "runtime-scope",
                 "Final-chain Runtime Audit is retired; use node audits and Runtime Finish")
         handlers = {
+            "runtime-close-scope": runtime.close_scope,
             "runtime-authorize": runtime.authorize, "runtime-run": runtime.run, "runtime-review": runtime.review,
             "runtime-report": runtime.report, "runtime-review-recovered": runtime.review,
             "runtime-scope": lambda args: runtime.scope(args.value), "runtime-audit": runtime.audit,
@@ -2383,7 +2466,7 @@ def dispatch(args, state, save, verify_report_layout, *, state_path=None):
                     (args.action in {"runtime-accept", "runtime-return"} and args.value in pending) or
                     (args.action == "runtime-return" and accepted_scope),
                     "formal Runtime Audit is at its Runtime Audit gate; user decision required")
-        if args.action in {"runtime-authorize", "runtime-report", "runtime-scope", "runtime-audit", "runtime-accept",
+        if args.action in {"runtime-close-scope", "runtime-authorize", "runtime-report", "runtime-scope", "runtime-audit", "runtime-accept",
                            "runtime-audit-repair", "runtime-finish", "runtime-next-batch"}:
             verify_code(runtime.root, runtime.contract["code_commit"])
         return handlers[args.action](args)
@@ -2395,7 +2478,7 @@ def proposal_return_steps(data):
     """Find reviewed checkpoints that can anchor a user-directed Proposal return."""
     audits = data["audits"]
     attempts = data["steps"]
-    if (data.get("return_stage") or data.get("finish") or
+    if (data.get("early_finish") or data.get("return_stage") or data.get("finish") or
             any(name != "final_chain" and not audit.get("acceptance") for name, audit in audits.items()) or
             any(runs and "facts" not in runs[-1] for runs in attempts.values())):
         return set()
@@ -2406,6 +2489,11 @@ def proposal_return_steps(data):
             and runs and effective_review(runs[-1]).get("verdict") == "PASS"}
 
 
+def delivery_nodes(data):
+    cancelled = set(data.get("early_finish", {}).get("cancelled_nodes", []))
+    return [node for node in data["node_order"] if node not in cancelled]
+
+
 def project(data):
     """Project the next coordinator stage from the independent step and audit records."""
     if data.get("finish"):
@@ -2414,7 +2502,10 @@ def project(data):
         return {"Building": "building_incomplete", "Proposal": "proposal",
                 "Decision": "user_decision_pending"}[data["return_stage"]]
     audits = data["audits"]
-    if all(audits.get(node, {}).get("acceptance") for node in data["node_order"]):
+    nodes = delivery_nodes(data)
+    if all(audits.get(node, {}).get("acceptance") for node in nodes):
+        if data.get("early_finish"):
+            return "runtime_finish_pending"
         return "batch_complete_pending" if data.get("next_batch") else "runtime_finish_pending"
     if any(name != "final_chain" and not audit.get("acceptance") for name, audit in audits.items()):
         return "milestone_audit_gate"
@@ -2422,8 +2513,10 @@ def project(data):
     contract = data["contract"]
     passed = {step for step, runs in attempts.items()
               if step not in data["reopen"] and runs and effective_review(runs[-1]).get("verdict") == "PASS"}
-    if any(not audits.get(node) and all(step in passed for step, spec in contract["steps"].items() if spec["node"] == node)
-           for node in data["node_order"]):
+    cancelled = set(data.get("early_finish", {}).get("decision", {}).get("cancelled_steps", []))
+    if any(not audits.get(node) and all(step in passed or step in cancelled
+                                       for step, spec in contract["steps"].items() if spec["node"] == node)
+           for node in nodes):
         return "milestone_audit_pending"
     if any(runs and "review" not in runs[-1] for runs in attempts.values()):
         return "runtime_step_review_pending"

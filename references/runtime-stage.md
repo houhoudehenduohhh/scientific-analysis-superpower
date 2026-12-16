@@ -68,6 +68,12 @@ assert no_unreviewed_upstream_output_is_used
 
 需要回到 Proposal 时，先登记 `runtime-return` 以保存旧规格快照和两阶段证据，再修订规范路径下的 Build Plan 与 Task MD。用户批准修订版后，用 [Harness 的 `proposal-rebind`](sdd-harness.md#runtime-命令) 绑定新规格并开始新 Building 周期。新审计与运行授权绑定新的合同和 `run_id`。
 
+## 提前结案
+
+已通过独立步骤审查的成果足以交付时，向用户列出拟保留结果、尚未启动的步骤以及拟取消的后续建设批次。取得用户单独、明确的取消裁决后，登记 `runtime-close-scope --evidence <裁决.json>`。裁决须包含当前 `contract_sha256`、保留步骤 ID 到通过审查的 `step_run_hash` 的映射 `passed_steps`、当前合同内全部未启动步骤 `cancelled_steps`、Build Plan 后续建设批次 `cancelled_scopes`（无则为 `[]`）、`reason`、`decided_at` 和 `user_message_ref`。
+
+Harness 验证已启动的步骤均有通过证据。登记后锁定剩余执行和节点推进。独立 Runtime Audit 只审保留范围，在部分完成的节点说明取消步骤及其影响。用户另行验收保留节点后，Runtime Finish 只交付已验收成果，并在「结果局限」列出取消的步骤、整节点和后续范围 ID。正常结案后工作树可用于下一轮 Proposal。若审计要求调整代码或规格，使用现有回退门禁处理。
+
 ## 阶段产物与停止
 
 采用当前路径约定的 Build Plan，其运行工作区为 `.tmp/sdd/<plan-id>/runtime/<run_id>/`。Harness 根据 [Runtime Report 模板](../templates/runtime-report.md)在其中的 `reports/` 记录每次尝试和节点事实，`reviews/` 保存独立步骤审查及技术初审，`evidence/` 保存合同、授权、审计裁决和发布绑定，`attempts/` 保留每次尝试的文件。早期已绑定运行继续使用原路径。`audits/runtime/` 根目录存放正式 Runtime Audit Markdown。功能单元根目录的 `reports/` 在 Runtime Finish 保存面向读者的交付说明。

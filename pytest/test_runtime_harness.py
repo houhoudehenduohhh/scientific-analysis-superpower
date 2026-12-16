@@ -461,6 +461,53 @@ def test_runtime_lifecycle_requires_independent_review_and_distinct_user_gates(s
     assert saved["finish_results"]["result_manifest"] == delivery["result_manifest"]
 
 
+def test_runtime_can_close_after_an_approved_pilot(scenario):
+    scenario.initialize()
+    scenario.authorize(["S1", "S2", "S3"])
+    first = scenario.run("S1")
+    scenario.cli("runtime-scope", "N01", denied="dependency S1")
+    scenario.review(first)
+    scenario.cli("runtime-scope", "N01", denied="dependency S2")
+
+    def close(denied=None, **overrides):
+        decision = scenario.file(".tmp/close-scope.json", {
+            "contract_sha256": scenario.building["contract_sha256"],
+            "cancelled_steps": ["S2", "S3"], "cancelled_scopes": [],
+            "passed_steps": {"S1": first["step_run_hash"]},
+            "decided_at": datetime.now(timezone.utc).isoformat(),
+            "user_message_ref": "user-approved-early-finish", "reason": "The pilot answers the research question.",
+            **overrides,
+        })
+        return scenario.cli("runtime-close-scope", "--evidence", decision, denied=denied)
+
+    before = scenario.state.read_bytes()
+    close(denied="exactly the unstarted", cancelled_steps=["S1", "S2", "S3"])
+    close(denied="retained passing", passed_steps={"S1": "stale"})
+    close(denied="separate user decision", user_message_ref="user-runtime-S1-S2-S3")
+    assert scenario.state.read_bytes() == before
+    assert close()["status"] == "milestone_audit_pending"
+    scenario.run("S2", denied="locks Runtime execution")
+    scenario.cli("runtime-next-batch", denied="locks Runtime execution")
+    scenario.cli("runtime-scope", "N02", denied="cancelled Runtime node")
+    scope = scenario.cli("runtime-scope", "N01")
+    assert list(scope["steps"]) == ["S1"]
+    assert scope["cancelled_steps"] == ["S2"]
+
+    finish = scenario.file("reports/runtime_finish.md", "## 阶段性结果\nOne result.\n\n## 结果局限\nPilot only.\n")
+    scenario.cli("runtime-finish", "--artifact", finish, denied="not accepted")
+    audit = scenario.audit("N01")
+    scenario.accept("N01", audit, denied="separate from", user_message_ref="user-approved-early-finish")
+    scenario.accept("N01", audit)
+    assert scenario.cli("runtime-status")["status"] == "runtime_finish_pending"
+    scenario.cli("runtime-finish", "--artifact", finish, denied="must list the cancelled")
+    finish.write_text("## 阶段性结果\nOne result.\n\n## 结果局限\nCancelled S2 and S3, including N02.\n", encoding="utf-8")
+    delivered = scenario.cli("runtime-finish", "--artifact", finish)
+    assert delivered["status"] == "runtime_finished"
+    assert list(delivered["result_manifest"]) == ["S1"]
+    assert [node["node_id"] for node in delivered["node_audits"]] == ["N01"]
+    assert delivered["early_finish"]["decision"]["cancelled_steps"] == ["S2", "S3"]
+
+
 def test_runtime_rejects_legacy_transition_and_stale_or_unscoped_authority(scenario):
     scenario.cli("transition", "--to", "runtime_authorized", "--user-accepted", denied="runtime-init")
     scenario.initialize(denied="must follow", accepted_at="2023-01-01T00:00:00Z")
