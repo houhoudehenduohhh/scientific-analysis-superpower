@@ -88,7 +88,7 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 | `runtime-audit-repair <node_id> --evidence <初审返工.json>` | 正式审计登记前，按同一范围内的独立初审证据集中修复一次，重审受影响的步骤和节点。 |
 | `runtime-audit <node_id> --evidence <审计登记.json>` | 绑定正式审计报告并停在用户门禁。 |
 | `runtime-accept <node_id> --evidence <用户接受.json>` | 登记用户对所呈现版本的明确接受。 |
-| `runtime-return <step_id或node_id> --evidence <返工裁决.json>` | 绑定当前步骤或正式审计的裁决，按受影响范围返工或交回上游。节点尚有未启动步骤且无正式审计时，可用已通过步骤的 `step_run_hash` 和独立用户裁决退回 Proposal。 |
+| `runtime-return <step_id或node_id> --evidence <返工裁决.json>` | 绑定当前步骤或正式审计的裁决，按受影响范围返工或交回上游。节点尚有未启动步骤且无正式审计时，可用已通过步骤的 `step_run_hash` 和独立用户裁决退回 Proposal。已审查失败的步骤可登记[用户规格变更裁决](#runtime-用户规格变更裁决)。 |
 | `runtime-next-batch` | 核对本批所有里程碑的 Runtime Audit 已获接受，归档当前周期并进入下一批 Proposal。 |
 | `proposal-rebind --build-plan <修订的 Build Plan 路径> --evidence <新Spec批准.json>` | 在 Runtime 返回 Proposal 或完成建设批次交接后登记用户新批准的计划和任务指纹，开始新 Building 周期。 |
 | `runtime-finish --artifact <交付说明.md>` | 复核所有节点的接受、证据和结果指纹，登记交付说明。 |
@@ -139,6 +139,14 @@ Runtime 内返工记录绑定本次 `step_run_hash` 或审计 `scope_hash` 并�
 上下游产物同时受损时，用最早受影响且已有正式审计的节点作为本次 `runtime-return` 的范围。在同一份 `artifact_loss` 清单中列明该范围及其受影响下游的已审损失，`steps` 列出这些产物的生产步骤。Harness 在归档前核对受影响范围和未变更证据。下游步骤仍须等上游新审计获接受，下游重跑须重新授权。
 
 返回 Building 或 Proposal 后，`state.json` 的 `building_history` 和 `runtime_history` 保留旧周期证据，新周期重新注册任务、累积任务修复轮次并生成 Building Audit。为新周期的账本、报告、合同、裁决、运行授权使用新路径，并采用新的 `audit_id` 和 `run_id`。返回 Building 时沿用现有已批准规格，以新提交经过 Building Audit 并登记用户新的接受与运行授权。
+
+### Runtime 用户规格变更裁决
+
+步骤已登记需修复或证据不足的独立审查，用户明确批准改变验收边界时，使用 `runtime-return <step_id> --evidence <裁决.json>`。裁决登记 `decision_type: user_spec_change`、`route: Proposal`、当前 `step_run_hash`、原步骤审查 JSON 回执的 `review_sha256`、具体更改原因 `reason`、本次批准消息 `user_message_ref` 和带时区的 `decided_at`。已有回收复审时，同时登记其 JSON 回执的 `recovery_review_sha256`。
+
+Harness 验证当前尝试与审查身份、用户消息和时间顺序。节点已有正式审计、步骤已被重新打开或仍有活动尝试时，此裁决无法登记。退回时归档旧运行，原审查结论和产物供新版规格核验复用。普通失败继续按独立审查路由处理。新版规格需取得独立批准，再调用 `proposal-rebind`。
+
+### 重新绑定 Proposal
 
 返回 Proposal 时，Harness 先将已批准的 Build Plan 和 Task MD 快照写入 `<state.json 所在目录>/history/<旧 run_id>/`。此后可在规范路径修订文档，使用 `status` 查看归档。用户批准修订版后，将文档的 `decision` 和 `approval_status` 更新为 `approved`，计算最终 SHA-256。`proposal-rebind` 接收 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区的时间）和 `user_message_ref`（返工裁决之后的新批准消息）。换绑时以所选工作树当前 Git 提交为新一轮基线，只核对本轮获批任务的主入口标记。已有常规文件应标为「既有」，尚未纳入基线的入口按计划标为「新增」或「迁移」。正式通过的 Building Audit 登记前按同一基线复核。重绑定后逐个注册这些 Task MD 并走完整 Building 流程。新的 `runtime-init` 接受记录用 `spec_approval_ref` 引用本次批准消息，另行登记运行授权。
 

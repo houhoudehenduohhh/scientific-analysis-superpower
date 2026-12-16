@@ -1783,12 +1783,12 @@ class Runtime:
         markdown_field(report_content, "verdict", verdict)
         markdown_field(report_content, "return_stage", review["route"] or "none")
         markdown_field(report_content, "ac_statuses", acs, json_value=True)
-        record = {**review, "report": report_record, "receipt": receipt}
+        record = {**review, "report": report_record, "receipt": receipt, "registered_at": now()}
         if completion:
             markdown_field(report_content, "completion_sha256", completion["receipt"]["sha256"])
             if verdict == "PASS":
                 markdown_field(report_content, "remote_job_id", completion["remote_job_id"])
-            record.update(completion=completion, registered_at=now())
+            record["completion"] = completion
         attempt[key] = record
         self.save(args.action)
         return {"step_id": name, **record}
@@ -2175,6 +2175,43 @@ class Runtime:
             require(self.scope(scope)["scope_hash"] == audit["scope_hash"],
                     f"artifact loss recovery Runtime Audit scope changed: {scope}")
 
+    def verify_spec_change_return(self, name, decision, decided_at):
+        require(decision["route"] == "Proposal" and name in self.steps and "artifact_loss" not in decision,
+                "user_spec_change requires a step-scoped Proposal return")
+        require(not self.data.get("return_stage") and not self.data.get("finish"),
+                "user_spec_change requires an open Runtime cycle")
+        require(self.steps[name]["node"] not in self.data["audits"] and name not in self.data["reopen"],
+                "user_spec_change requires a current review in an unaudited node")
+        require(not any(runs and "facts" not in runs[-1] for runs in self.data["steps"].values()),
+                "cannot return while a Runtime attempt is active")
+        attempts = self.data["steps"][name]
+        require(attempts and effective_review(attempts[-1]).get("verdict") in FAIL,
+                "user_spec_change requires a failed Runtime Task Review")
+        attempt = attempts[-1]
+        facts = self.check_attempt(attempt, outputs=False)
+        require(decision.get("step_run_hash") == facts["step_run_hash"], "return attempt hash mismatch")
+        original = attempt["review"]
+        verify_review(original)
+        require(decision.get("review_sha256") == original["receipt"]["sha256"],
+                "user_spec_change must bind the original Runtime Task Review receipt")
+        # Older reviews were recorded without a registration time. Their bound
+        # attempt still supplies a lower bound for a fresh user decision.
+        review_time = timestamp(original.get("registered_at", facts["finished_at"]))
+        recovered = attempt.get("recovery_review")
+        if recovered:
+            verify_review(recovered)
+            completion = recovered["completion"]
+            for binding in [completion["receipt"], completion["remote_receipt"], *completion["outputs"].values()]:
+                verify_file(binding)
+            require(decision.get("recovery_review_sha256") == recovered["receipt"]["sha256"],
+                    "user_spec_change must bind the recovered review receipt")
+            review_time = timestamp(recovered["registered_at"])
+        require(decided_at > review_time, "user_spec_change decision must follow the current review")
+        used = runtime_message_refs(self.data)
+        for prior in self.state.get("runtime_history", []):
+            used.update(runtime_message_refs(prior))
+        require(decision["user_message_ref"] not in used, "Runtime return decision message already used")
+
     def return_stage(self, args):
         name = args.value
         decision, receipt = self.read_attachment(args.evidence)
@@ -2201,7 +2238,9 @@ class Runtime:
             if recover_loss:
                 require(decision["artifact_loss"] == held["decision"].get("artifact_loss"),
                         "resolution must bind the held artifact loss")
-        if name in self.steps:
+        if decision.get("decision_type") == "user_spec_change":
+            self.verify_spec_change_return(name, decision, decided_at)
+        elif name in self.steps:
             require(not recover_loss, "artifact loss recovery requires a registered Runtime Audit")
             attempts = self.data["steps"][name]
             verdict = effective_review(attempts[-1]).get("verdict") if attempts else None
