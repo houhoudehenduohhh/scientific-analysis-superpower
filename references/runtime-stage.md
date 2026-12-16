@@ -31,7 +31,7 @@ assert no_unreviewed_upstream_output_is_used
 
 ## 运行与记录
 
-执行前按 [Runtime Harness 命令](sdd-harness.md#runtime-命令)核对当前可执行范围。正式步骤从 `runtime-run` 启动，协调者使用返回的尝试身份派发独立审查，通过 `runtime-review` 登记裁决，并用 `runtime-report` 生成已核对的节点事实汇总。
+执行前按 [Runtime Harness 命令](sdd-harness.md#runtime-命令)核对当前可执行范围。正式步骤从 `runtime-run` 启动，协调者使用返回的尝试身份派发独立审查，通过 `runtime-review` 登记裁决，并用 `runtime-report` 生成已核对的节点事实汇总。协调者产生的临时探查脚本、缓存和归档按[绑定账本的路径规则](sdd-harness.md#临时文件与源码归档)处理。
 
 若派发 Runtime 执行子 Agent，在创建工具参数中省略 `model` 以继承当前对话模型，并显式传入 `reasoning_effort: low`。
 

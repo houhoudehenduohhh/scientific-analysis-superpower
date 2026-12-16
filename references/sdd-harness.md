@@ -58,6 +58,14 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 
 此前已登记的报告按原绝对路径和指纹复核。继续执行或恢复时保留原报告和已登记的引用。
 
+### 临时文件与源码归档
+
+用 `resolve-workspace <PLAN> --worktree <WORKTREE>` 取得当前 Proposal 已绑定的 SDD 工作区。返回的绝对路径是该工作树中 `.tmp/sdd/<计划名>/state.json` 的父目录。将一次性测量脚本、测试缓存和临时中间文件放在该目录的 `scratch/` 下。
+
+归档前，从该绝对路径生成目的地，再用 `resolve-workspace <PLAN> --worktree <WORKTREE> --artifact <目标绝对路径>` 校验。校验通过后再移动或写入。对话目录、功能单元根目录和其他 Proposal 的工作区各有用途，临时归档统一以当前账本目录定位。
+
+仅供复查的源码可保存在该账本目录的 `archive/` 下，例如以 `.py.txt`、`.ps1.txt` 保存，记录原文件名、指纹及关联证据。正式预检前清理用完的一次性脚本。Runtime 命令实际需要的脚本应纳入受审代码或通过合同绑定，Harness 仍会扫描 Git 忽略的未绑定代码。
+
 ## Runtime 命令
 
 本地启动或传输失败后，若同次远端作业已经结束，先核实作业身份与全部合同产物。将原始远端凭据和回收产物保存在该运行工作区的 `recovery/<step_id>-rNN/`，保留原失败尝试目录。于 `evidence/` 写完成登记 JSON，字段为 `run_id`、`step_id`、原 `step_run_hash`、`code_commit`、`remote_job_id`、带时区的 `completed_at`、远端 `exit_code`、`remote_receipt` 及 `outputs`。前者用 `{path, sha256}`，后者将合同逻辑输出路径映射到同样的文件绑定。
