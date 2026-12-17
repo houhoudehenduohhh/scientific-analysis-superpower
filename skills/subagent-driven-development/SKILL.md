@@ -9,12 +9,38 @@ The root router must keep the workflow in SDD until its Building gate passes.
 Run the Building entry in [Building boundaries](../../references/build-stage.md#前置与工作区)
 against the unit root approved in the Build Plan. Register the Building gate before reporting completion.
 
+**Controller exit condition (mandatory):** From approved Building entry, keep
+the current conversation working through implementation, Task Review, repairs,
+Re-review, Overall Review and formal Building Audit. Before sending a final
+response, run `sdd-harness.py status <state.json>` on the bound workspace
+and reconcile every dispatched subagent with the pending evidence.
+
+- At dispatch, record the subagent ID, role and expected report in the existing
+  ledger.
+- While a required subagent is running, remain in the active turn and wait.
+  If a wait times out, check its status and wait again within the platform limit.
+- When a subagent completes, collect and verify its report, register the
+  corresponding Harness evidence, and execute the next allowed action.
+  On resumption, recover existing reports and dispatch records first.
+- Normal exit requires `building_audit_gate` and the formal audit registered
+  for the current reviewed version. Present the result and limitations for
+  the user's decision.
+- Earlier exit is reserved for an explicit user pause, a decision requiring
+  the user, an unresolved substantive defect at the existing repair cap,
+  or a concrete blocker that cannot be
+  recovered within the approved scope. Identify the incomplete state,
+  pending evidence and required decision or blocker before yielding.
+
+A progress update belongs in commentary while Building remains active.
+
 Run `scripts/check-fix-loop` after every Task Review that reports
 `CHANGES_REQUIRED` or Critical/Important findings. Until it passes, keep the
 current task active and do not report completion or dispatch the next task.
 
 Initialize and update the plan state with `scripts/sdd-harness.py`. Do not
-advance a task or phase by prose alone. A rejected transition is a hard stop.
+advance a task or phase by prose alone. A rejected transition blocks that
+transition. Read the rejection and current Harness state, then recover and
+retry within the approved scope, or follow the controller exit condition.
 
 Before registering or dispatching any task, run the Harness action
 `verify-task-spec <state.json> --artifact <Task-Spec.md>`. It checks the exact
@@ -38,7 +64,10 @@ configuration, documentation, or generated-file exception.
 **Narration:** between tool calls, narrate at most one short line — the
 ledger and the tool results carry the record.
 
-**Continuous execution:** Do not pause to check in with your human partner between tasks. Execute approved tasks without routine check-ins. Stop for a material scientific or Build Plan change, an unresolved substantive defect at the five-round cap, the conditions below, or completion of the final Building Audit report.
+**Continuous execution:** Execute approved tasks through the current
+Building Audit without routine check-ins. Follow the controller exit condition
+above, including material scientific or Build Plan changes and substantive
+findings still open at the five-round repair cap.
 
 **Rulings, not stalls.** A running plan does not wait on a human. Conflicts,
 ambiguities, plan defects, a cap you would have asked to exceed — decide
@@ -175,16 +204,13 @@ Everything you paste into a dispatch prompt — and everything a subagent
 prints back — stays resident in your context for the rest of the session
 and is re-read on every later turn. Hand artifacts over as files.
 
-**Waiting on dispatched subagents:** never poll a wait interface with
-short timeouts, and never sit in one silent, open-ended wait either.
-While you have local work — ledger updates, packaging the next review,
-reading reports — keep working; child results arrive on their own.
-When you are genuinely idle, wait in bounded stretches (five to ten
-minutes, where your platform allows), and between stretches post one
-line of status and reconcile your live children: list them, and chase
-any that finished without reporting. A bounded stretch keeps nearly
-all of a long wait's efficiency while guaranteeing a stuck or lost
-child is noticed within minutes, not at the end of the session.
+**Waiting on dispatched subagents:** while useful local work remains, update
+the ledger, prepare review packages or read reports. When dependent work must
+wait, use the platform's supported bounded wait mechanism. After a timeout,
+list the dispatched subagents, collect completed reports and continue waiting
+for any still needed. Prefer a durable report in the bound SDD workspace on
+recovery, and resolve a missing or failed report before advancing. Use concise
+commentary to report progress, then follow the controller exit condition.
 
 ### 1. Dispatch the implementer
 
