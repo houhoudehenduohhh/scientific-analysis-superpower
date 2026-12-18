@@ -60,7 +60,14 @@ ACTION_TARGETS = {
  "execute_runtime_step":{"runtime_step_pending"}, "dispatch_runtime_step_reviewer":{"runtime_step_review_pending"},
  "retry_runtime_step":{"runtime_step_pending"}, "return_building":{"building_incomplete"}, "return_proposal":{"proposal"},
  "dispatch_milestone_audit":{"milestone_audit_pending"}, "advance_next_batch":{"proposal"},
- "dispatch_runtime_finish":{"runtime_finish_pending"}}
+ "dispatch_runtime_finish":{"runtime_finish_pending"},
+ "repair_building_audit":{"building_incomplete"}, "register_building_gate":{"building_audit_gate"}, "initialize_runtime":{"runtime_authorization_pending"}, "accept_runtime_audit":{"runtime_step_pending","runtime_finish_pending","batch_complete_pending"},
+ "rebind_authorized_node":{"building_incomplete"}, "return_runtime":{"runtime_step_pending","runtime_authorization_pending"}}
+
+BUILDING_RETURN_STATES = PHASE_STATUSES["building"] | PHASE_STATUSES["building_audit"]
+for status in BUILDING_RETURN_STATES - {"user_decision_pending"}:
+    NEXT[status].append("return_proposal")
+
 
 def _phase(status, *, runtime=False):
     if status == "user_decision_pending" and runtime:
@@ -79,6 +86,96 @@ def runtime_actions(data, status):
     actions = NEXT[status]
     if "return_proposal" not in actions and proposal_return_steps(data):
         return [*actions, "return_proposal"]
+    return actions
+
+
+def automatic_building_repair_budget_available(state):
+    import sdd_auto
+    import runtime_harness as runtime
+
+    if not sdd_auto.is_auto(state):
+        return False
+    parent = state["proposal_authorization"]["receipt"]
+    scope = runtime.execution_scope_id(state.get("spec_approval", {}))
+    previous_repair = any(
+        item.get("building_repair", {}).get("decision", {}).get("proposal_authorization_ref") == parent
+        and runtime.execution_scope_id(item["spec_approval"]) == scope
+        for item in state.get("building_history", []))
+    return not previous_repair and runtime.automatic_return_count(state, scope) < 5
+
+
+def automatic_building_repair_available(state):
+    import runtime_harness as runtime
+    import sdd_unit_git as unit_git
+
+    if not automatic_building_repair_budget_available(state):
+        return False
+    try:
+        commit = unit_git.head(Path(state["git"]["worktree"]))
+        runtime.verify_overall_review(state, state["evidence"].get("building_audit_pending", []),
+                                      commit, audit=state["evidence"]["building_audit"], require_pass=True)
+    except (SystemExit, ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
+def controller_actions(state, status):
+    import sdd_auto
+    import runtime_harness as runtime
+
+    data = state.get("runtime")
+    actions = runtime_actions(data, status) if data else NEXT[status]
+    if not sdd_auto.is_auto(state):
+        return actions
+    if status == "building_audit_gate":
+        reports = state.get("evidence", {}).get("building_audit", [])
+        if reports:
+            content = "\n".join(runtime.markdown_lines_outside_code(
+                _evidence_text(reports).splitlines()))
+            assessment = runtime.markdown_value(content, "assessment", default=None)
+            if assessment in runtime.FAIL and runtime.markdown_value(
+                    content, "return_stage", default=None) == "Building" and automatic_building_repair_available(state):
+                return ["repair_building_audit", "return_proposal"]
+            if assessment in runtime.PASS and state.get("building_runtime_contract"):
+                gate = state.get("building_gate", {})
+                expected = {"report_sha256": reports[0]["sha256"],
+                            "contract_sha256": state["building_runtime_contract"]["sha256"]}
+                current_gate = (gate.get("audit_binding") == expected and gate.get("audit") == reports
+                                and gate.get("build_plan") == state["refs"]["build_plan"]
+                                and gate.get("task_specs") == {
+                                    task_id: task["task_spec_sha256"]
+                                    for task_id, task in state["tasks"].items()})
+                return ["initialize_runtime" if current_gate else "register_building_gate", "return_proposal"]
+    elif status == "milestone_audit_gate" and data:
+        pending = {name: audit for name, audit in data["audits"].items()
+                   if name != "final_chain" and not audit.get("acceptance")}
+        if pending and all(audit.get("assessment") in runtime.PASS for audit in pending.values()):
+            return ["accept_runtime_audit"]
+        if len(pending) == 1:
+            node, audit = next(iter(pending.items()))
+            route = audit.get("route")
+            if audit.get("assessment") in runtime.FAIL and route in {"Runtime", "Building"}:
+                available = runtime.automatic_return_available(
+                    state, data, repair_node=node if route == "Runtime" else None)
+                if available:
+                    return ["return_runtime" if route == "Runtime" else "return_building"]
+    elif status == "runtime_fix_pending" and data:
+        failed = [runs for runs in data["steps"].values() if runs
+                  and runtime.effective_review(runs[-1]).get("verdict") in runtime.FAIL]
+        routes = {runtime.effective_review(runs[-1]).get("route") for runs in failed}
+        if routes == {"Runtime"} and all(len(runs) <= 5 and not runs[-1].get("recovery_review")
+                                         for runs in failed):
+            return ["retry_runtime_step"]
+        if routes and routes <= {"Runtime", "Building"} and "Building" in routes and (
+                runtime.automatic_return_available(state, data)):
+            return ["return_building"]
+        return ["wait_for_user_decision"]
+    elif status == "proposal":
+        prior = state.get("runtime_history", [])
+        history = state.get("building_history", [])
+        if prior and prior[-1].get("batch_completed_at") and not (
+                history and history[-1].get("proposal_return")):
+            return ["rebind_authorized_node"]
     return actions
 
 
@@ -253,6 +350,13 @@ def _validate_record(rec, label):
         raise SystemExit("evidence fingerprint changed: " + str(p))
 
 def validate_evidence(state):
+    import sdd_auto
+
+    if sdd_auto.is_auto(state):
+        try:
+            sdd_auto.require_authorization(state)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise SystemExit(f"invalid auto Proposal authorization: {exc}") from None
     refs = state.get("refs", {})
     for name in ("build_plan",):
         if name not in refs:
@@ -269,7 +373,11 @@ def validate_evidence(state):
     status = state.get("status")
     actions = state.get("next_allowed_actions")
     if status in NEXT and actions != NEXT[status]:
-        if not (state.get("runtime") and actions == runtime_actions(state["runtime"], status)):
+        # Older states did not advertise the extra return actions.
+        building_return = status in BUILDING_RETURN_STATES - {"user_decision_pending"} and actions == NEXT[status][:-1]
+        runtime_return = state.get("runtime") and actions == runtime_actions(state["runtime"], status)
+        auto_actions = sdd_auto.is_auto(state) and actions == controller_actions(state, status)
+        if not (building_return or runtime_return or auto_actions):
             raise SystemExit("next_allowed_actions mismatch")
     acceptance = state.get("user_acceptance")
     if acceptance and acceptance.get("accepted"):
@@ -285,10 +393,12 @@ def validate_evidence(state):
 def sync_manifests(root, state):
     root=Path(root); refs=state.get("refs", {}); status=state.get("status"); phase=_phase(status, runtime="runtime" in state)
     view={"build_plan":refs.get("build_plan"), "build_plan_sha256":refs.get("build_plan",{}).get("sha256") if refs.get("build_plan") else None}
-    batch_id = state.get("spec_approval", {}).get("batch_id")
-    if batch_id is not None:
-        view["batch_id"] = batch_id
-    elif status == "proposal" and state.get("runtime_history"):
+    approval = state.get("spec_approval", {})
+    view["execution_mode"] = "auto" if state.get("proposal_authorization") else "manual"
+    for key in ("node_id", "batch_id"):
+        if key in approval:
+            view[key] = approval[key]
+    if not ("node_id" in view or "batch_id" in view) and status == "proposal" and state.get("runtime_history"):
         prior = state["runtime_history"][-1]
         if "batch_completed_at" in prior:
             view["next_batch"] = prior["next_batch"]
@@ -321,7 +431,7 @@ def sync_manifests(root, state):
 
 def reconcile_manifests(root):
     root=Path(root); a=read(root/"analysis-state.json"); b=read(root/"building/manifest.json"); r=read(root/"runtime/manifest.json")
-    for key in ("build_plan_sha256", "git"):
+    for key in ("build_plan_sha256", "git", "execution_mode"):
         if a.get(key)!=b.get(key) or a.get(key)!=r.get(key): raise SystemExit("manifest reference mismatch: "+key)
     if a.get("building_manifest")!="building/manifest.json" or a.get("runtime_manifest")!="runtime/manifest.json": raise SystemExit("manifest link mismatch")
     if a.get("phase") in {"runtime", "runtime_audit", "runtime_finish"} and r.get("status")!=a.get("status"): raise SystemExit("runtime manifest status mismatch")
@@ -335,7 +445,7 @@ def main():
 
     # Accept the documented command-first form as well as the historical
     # STATE COMMAND form used by existing SDD workspaces.
-    commands={"init", "status", "transition", "allowed", "verify", "verify-report", "verify-task-spec", "verify-build-plan", "register-task", "gate", "revise-building-audit", "proposal-rebind",
+    commands={"init", "status", "transition", "allowed", "verify", "verify-report", "verify-task-spec", "verify-build-plan", "register-task", "gate", "revise-building-audit", "building-return", "proposal-rebind",
               "prepare-git", "resolve-workspace", "python-environment-fingerprint", "proposal-review"} | runtime_harness.COMMANDS
     if len(sys.argv) > 2 and sys.argv[1] in commands:
         sys.argv[1], sys.argv[2] = sys.argv[2], sys.argv[1]
@@ -397,7 +507,7 @@ def main():
         if args.action == "prepare-git":
             if args.worktree:
                 raise ValueError("prepare-git establishes the approved unit root before worktree creation")
-            unit, _, _, _ = approved_build_plan(path, args.evidence)
+            unit, _, _, _, _ = approved_build_plan(path, args.evidence)
             print(json.dumps(unit_git.prepare(unit, unit), ensure_ascii=True))
             return
         if args.action == "resolve-workspace":
@@ -442,7 +552,7 @@ def main():
         if args.action == "init":
             if not args.build_plan:
                 raise ValueError("init requires --build-plan")
-            unit, plan, approval, receipt = approved_build_plan(args.build_plan, args.evidence)
+            unit, plan, approval, receipt, authorization = approved_build_plan(args.build_plan, args.evidence)
             worktree = unit_git.approved_worktree(unit, approval, args.worktree)
             path = unit_git.verify_state_location(path, worktree, plan["path"])
             binding = unit_git.prepare(unit, worktree)
@@ -480,6 +590,8 @@ def main():
                      "fix_round": 0, "tasks": {}, "evidence": {}, "refs": refs,
                      "spec_approval": approval, "git": binding,
                      "next_allowed_actions": NEXT["building_incomplete"]}
+            if authorization:
+                state["proposal_authorization"] = authorization
             write(path, state)
             root = path.parent
             write(root / "analysis-state.json", {"phase": "building", "status": "building_incomplete", "building_manifest": "building/manifest.json", "runtime_manifest": "runtime/manifest.json", "build_plan": refs.get("build_plan"), "next_allowed_actions": NEXT["building_incomplete"]})
@@ -637,16 +749,19 @@ def verify_build_plan_layout(build_plan):
     return {"build_plan": str(Path(build_plan).resolve()), "layout": "valid"}
 
 
-def archive_building_cycle(root, state, runtime):
-    run_id = runtime["contract"]["run_id"]
+def archive_building_cycle(root, state, run_id, *, to_proposal=False, building_return=None, building_repair=None):
     history = {"run_id": run_id, "refs": state["refs"], "tasks": state["tasks"],
                "task_id": state["task_id"], "fix_round": state["fix_round"], "evidence": state["evidence"]}
     for key in ("building_gate", "user_acceptance", "spec_approval", "artifact_bindings", "artifacts",
                 "artifact_verifications", "building_runtime_contract", "building_audit_registered_at",
-                "building_audit_revisions"):
+                "building_audit_revisions", "proposal_authorization"):
         if key in state:
             history[key] = state[key]
-    if runtime["return_stage"] == "Proposal":
+    if building_return is not None:
+        history["proposal_return"] = building_return
+    if building_repair is not None:
+        history["building_repair"] = building_repair
+    if to_proposal:
         import sdd_unit_git as unit_git
 
         root = root.resolve()
@@ -682,7 +797,7 @@ def archive_building_cycle(root, state, runtime):
     for key in ("building_gate", "user_acceptance", "spec_approval", "artifact_bindings", "artifacts",
                 "artifact_verifications", "building_runtime_contract", "building_audit_registered_at",
                 "building_audit_revisions"):
-        if key != "spec_approval" or runtime["return_stage"] == "Proposal":
+        if key != "spec_approval" or to_proposal:
             state.pop(key, None)
     state.setdefault("building_history", []).append(history)
     state.update(tasks={}, task_id=None, fix_round=0, evidence={})
@@ -726,6 +841,7 @@ def proposal_review(plan_path, scope, evidence):
 
 
 def approved_build_plan(plan_path, approval_path, *, completed=()):
+    import sdd_auto
     import runtime_harness as runtime
     from sdd_layout import batch_plan, proposal_layout
     import sdd_proposal_review as review
@@ -744,6 +860,20 @@ def approved_build_plan(plan_path, approval_path, *, completed=()):
     runtime.require(approval.get("build_plan_sha256") == plan["sha256"],
                     "Spec approval Build Plan fingerprint differs")
     layout = batch_plan(content)
+    mode = sdd_auto.execution_mode(content)
+    runtime.require(approval.get("execution_mode", "manual") == mode,
+                    "Spec receipt execution_mode must match the approved Build Plan")
+    runtime.require(approval.get("decision_source") in {None, "user"},
+                    "fresh Spec approval must be a real user decision")
+    if mode == "auto":
+        authorization = sdd_auto.validate_full_approval(unit, plan, content, declared_tasks,
+                                                        layout, approval, receipt)
+        scope, scoped_tasks = sdd_auto.scope_tasks(layout, declared_tasks, completed)
+        if layout and layout.get("scope_key", "batch_id") in approval:
+            runtime.require(approval[layout.get("scope_key", "batch_id")] == scope,
+                            f"Spec approval requires eligible {layout.get('scope_key', 'batch_id')} {scope}")
+        return unit, plan, sdd_auto.scoped_approval(approval, layout, scope, scoped_tasks), receipt, authorization
+
     scope = None
     if layout is None:
         runtime.require(not completed and "batch_id" not in approval,
@@ -771,7 +901,7 @@ def approved_build_plan(plan_path, approval_path, *, completed=()):
     suffix = f" {scope}" if scope else ""
     runtime.require(result and result["verdict"] == "PASS",
                     f'current Spec requires a passing Proposal review. Run proposal-review "{plan["path"]}"{suffix}')
-    return unit, plan, approval, receipt
+    return unit, plan, approval, receipt, None
 
 
 def verify_completed_plan(plan, completed, state):
@@ -809,20 +939,130 @@ def verify_completed_plan(plan, completed, state):
                               "sha256": snapshots[task_id]["sha256"]}, f"completed task {task_id}")
 
 
+def automatic_building_repair(state, path, request, request_receipt):
+    import sdd_auto
+    import runtime_harness as runtime
+    import sdd_unit_git as unit_git
+
+    runtime.require(state["status"] == "building_audit_gate" and "runtime" not in state,
+                    "automatic Building repair requires the registered formal Building Audit gate")
+    authorization = sdd_auto.require_authorization(state)
+    runtime.require(automatic_building_repair_budget_available(state),
+                    "automatic formal Building repair exhausted; user decision required")
+    runtime.require(not {"user_message_ref", "decision_ref", "decided_at", "proposal_authorization_ref"} & request.keys(),
+                    "automatic Building return request cannot supply decision authority fields")
+    runtime.text(request.get("reason"), "Building repair reason")
+    reports = state.get("evidence", {}).get("building_audit", [])
+    runtime.require(len(reports) == 1, "automatic Building repair requires one formal Building Audit")
+    report = reports[0]
+    runtime.verify_file(report)
+    runtime.require(request.get("route") == "Building"
+                    and request.get("build_plan_sha256") == state["refs"]["build_plan"]["sha256"]
+                    and request.get("report_sha256") == report["sha256"],
+                    "automatic Building repair must bind the current formal audit and Plan")
+    content = "\n".join(runtime.markdown_lines_outside_code(_evidence_text(reports).splitlines()))
+    runtime.require(runtime.markdown_value(content, "assessment") in runtime.FAIL
+                    and runtime.markdown_value(content, "return_stage", default=None) == "Building",
+                    "automatic Building repair requires the independent audit's failing Building route")
+    worktree = Path(state["git"]["worktree"])
+    commit = unit_git.head(worktree)
+    runtime.verify_code(worktree, commit)
+    runtime.verify_overall_review(state, state["evidence"].get("building_audit_pending", []),
+                                  commit, audit=reports, require_pass=True)
+    parent = state["proposal_authorization"]["receipt"]
+    decision = {**request, "proposal_authorization_ref": parent,
+                "user_message_ref": authorization["user_message_ref"]}
+    decision["decision_ref"] = "auto:" + runtime.digest_value(
+        {"action": "building-repair", "decision": decision, "request": request_receipt})
+    decision_path = path.parent / "building" / (decision["decision_ref"].replace(":", "-") + ".json")
+    runtime.require(unit_git.inside(decision_path, path.parent, "automatic Building repair receipt",
+                                   unit_paths=True) == decision_path,
+                    "automatic Building repair receipt path must be canonical")
+    unit_git.reject_hardlink(decision_path)
+    if decision_path.exists():
+        existing, receipt = runtime.read_json(str(decision_path))
+        runtime.require({key: value for key, value in existing.items() if key != "decided_at"} == decision,
+                        "automatic Building repair receipt differs from current request")
+        runtime.timestamp(existing.get("decided_at"))
+        decision = existing
+    else:
+        decision["decided_at"] = runtime.now()
+        write(decision_path, decision)
+        _, receipt = runtime.read_json(str(decision_path))
+    record = {"decision": decision, "receipt": receipt, "request": request_receipt,
+              "report": report, "status": state["status"], "code_commit": commit}
+    cycle_id = "building-repair-" + decision["decision_ref"].split(":", 1)[1][:20]
+    runtime.require(all(item["run_id"] != cycle_id for item in state.get("building_history", [])),
+                    "automatic Building repair archive already exists")
+    archive_building_cycle(path.parent, state, cycle_id, building_repair=record)
+    state.update(status="building_incomplete", phase="building", next_allowed_actions=NEXT["building_incomplete"])
+
+
+def return_building_to_proposal(args, state, path):
+    import runtime_harness as runtime
+    import sdd_unit_git as unit_git
+
+    runtime.require(state["status"] in BUILDING_RETURN_STATES and "runtime" not in state,
+                    "building-return requires a current Building cycle before Runtime")
+    runtime.require(state.get("git") and state.get("spec_approval") and args.evidence,
+                    "building-return requires a bound Building cycle and user decision evidence")
+    runtime.require(not args.value and not args.build_plan and not args.artifact,
+                    "building-return takes only its user decision evidence")
+    decision, receipt = runtime.read_json(args.evidence)
+    unit_git.inside(receipt["path"], path.parent, "Building return decision", unit_paths=True)
+    if decision.get("decision_source") == "proposal_authorization":
+        return automatic_building_repair(state, path, decision, receipt)
+    approval = state["spec_approval"]
+    ref = runtime.text(decision.get("user_message_ref"), "Building return user message reference")
+    decided_at = runtime.timestamp(decision.get("decided_at"))
+    runtime.text(decision.get("reason"), "Building return reason")
+    audit = state["evidence"].get("building_audit", [])
+    expected_report = audit[0]["sha256"] if audit else None
+    runtime.require(decision.get("route") == "Proposal"
+                    and decision.get("build_plan_sha256") == state["refs"]["build_plan"]["sha256"]
+                    and decision.get("report_sha256") == expected_report,
+                    "Building return decision must bind the current Plan and any formal Building Audit")
+    used = runtime.archived_building_message_refs(state) | {approval["user_message_ref"]}
+    used.update(ref for run in state.get("runtime_history", []) for ref in runtime.runtime_message_refs(run))
+    runtime.require(ref not in used and decided_at > runtime.timestamp(approval["approved_at"]),
+                    "Building return requires a separate user decision after the current Spec approval")
+    cycle_id = "building-return-" + receipt["sha256"][:20]
+    runtime.require(all(entry["run_id"] != cycle_id for entry in state.get("building_history", [])),
+                    "Building return archive already exists in state")
+    previous = {"decision": decision, "receipt": receipt, "status": state["status"],
+                "code_commit": unit_git.head(Path(state["git"]["worktree"]))}
+    archive_building_cycle(path.parent, state, cycle_id, to_proposal=True, building_return=previous)
+    state.update(status="proposal", phase="proposal", next_allowed_actions=NEXT["proposal"])
+
+
 def rebind_proposal(args, state, state_path):
+    import sdd_auto
     import runtime_harness as runtime
     import sdd_layout
     import sdd_unit_git as unit_git
 
     prior_runs = state.get("runtime_history", [])
-    runtime.require(state["status"] == "proposal" and prior_runs
-                    and prior_runs[-1]["return_stage"] == "Proposal",
-                    "proposal-rebind requires a current Runtime return to Proposal")
-    runtime.require(args.build_plan and args.evidence, "proposal-rebind requires --build-plan and fresh Spec approval evidence")
+    history = state.get("building_history", [])
+    building_return = history[-1].get("proposal_return") if history else None
+    runtime.require(state["status"] == "proposal" and (building_return or
+                    (prior_runs and prior_runs[-1]["return_stage"] == "Proposal")),
+                    "proposal-rebind requires a current Building or Runtime return to Proposal")
+    runtime.require(args.build_plan, "proposal-rebind requires --build-plan")
     binding = state.get("git")
     completed = [run for run in prior_runs if "batch_completed_at" in run]
-    unit, plan, approval, receipt = approved_build_plan(args.build_plan, args.evidence,
-                                                        completed=[run["batch_id"] for run in completed])
+    reuse = not args.evidence
+    if reuse:
+        runtime.require(sdd_auto.is_auto(state) and not building_return and prior_runs
+                        and prior_runs[-1].get("batch_completed_at"),
+                        "proposal-rebind requires fresh Spec approval evidence outside an authorized automatic node handoff")
+        plan = evidence_record(args.build_plan)
+        _, approval = sdd_auto.derive_authorization(state, plan, require_current_scope=False)
+        authorization = state["proposal_authorization"]
+        receipt = authorization["receipt"]
+        unit = unit_git.plan_root(plan["path"])
+    else:
+        unit, plan, approval, receipt, authorization = approved_build_plan(
+            args.build_plan, args.evidence, completed=[runtime.execution_scope_id(run) for run in completed])
     if completed:
         verify_completed_plan(Path(plan["path"]).read_text(encoding="utf-8"), completed, state)
         runtime.Runtime(state, None, verify_report_layout, state_path=state_path).verify_completed_batches()
@@ -834,20 +1074,31 @@ def rebind_proposal(args, state, state_path):
                         "Proposal rebind must keep the initialized functional-unit Git root and Build Plan path")
     elif unit is not None:
         raise ValueError("declared unit Git root requires a fresh unit-scoped Building init")
-    ref = approval["user_message_ref"]
-    prior_refs = {entry["building_audit"]["binding"]["spec_approval_ref"] for entry in prior_runs}
-    prior_refs.update(runtime.earlier_batched_run_message_refs(state, approval.get("batch_id")))
-    prior = prior_runs[-1]
-    if "batch_completed_at" in prior:
-        eligible_at = prior["batch_completed_at"]
-    else:
-        decision = prior["return_decisions"][-1]["decision"]
-        eligible_at = decision["decided_at"]
-        prior_refs.add(decision["user_message_ref"])
-    prior_refs.update(audit["acceptance"]["user_message_ref"]
-                      for run in completed for audit in run["audits"].values())
-    runtime.require(ref not in prior_refs and runtime.timestamp(approval.get("approved_at")) > runtime.timestamp(eligible_at),
-                    "fresh Spec approval must follow the Proposal return and use a new user message")
+    if not reuse:
+        ref = approval["user_message_ref"]
+        prior_refs = {entry["building_audit"]["binding"]["spec_approval_ref"] for entry in prior_runs}
+        prior_refs.update(runtime.earlier_batched_run_message_refs(state, runtime.execution_scope_id(approval)))
+        prior_refs.update(runtime.archived_building_message_refs(state))
+        prior = prior_runs[-1] if prior_runs else {}
+        if building_return:
+            previous = history[-1]
+            _validate_record(building_return["receipt"], "Building return decision")
+            _validate_record(previous["refs"]["spec_approval"], "archived Spec approval")
+            for snapshot in previous["spec_snapshots"].values():
+                _validate_record(snapshot, "archived Building Spec")
+            # Revised specs can have been approved while the previous Building Audit was held.
+            eligible_at = previous["spec_approval"]["approved_at"]
+            prior_refs.update(ref for run in prior_runs for ref in runtime.runtime_message_refs(run))
+        elif "batch_completed_at" in prior:
+            eligible_at = prior["batch_completed_at"]
+        else:
+            decision = prior["return_decisions"][-1]["decision"]
+            eligible_at = decision["decided_at"]
+            prior_refs.add(decision["user_message_ref"])
+        prior_refs.update(audit["acceptance"]["user_message_ref"]
+                          for run in completed for audit in run["audits"].values())
+        runtime.require(ref not in prior_refs and runtime.timestamp(approval.get("approved_at")) > runtime.timestamp(eligible_at),
+                        "fresh Spec approval must be newer than the previous approval or Runtime return and use a new user message")
     worktree = Path(binding["worktree"])
     baseline = unit_git.head(worktree)
     runtime.require(baseline, "Proposal rebind requires a committed Building Git baseline")
@@ -855,6 +1106,10 @@ def rebind_proposal(args, state, state_path):
     state.update(refs={"build_plan": plan, "spec_approval": receipt}, spec_approval=approval,
                  building_baseline=baseline,
                  status="building_incomplete", phase="building", next_allowed_actions=NEXT["building_incomplete"])
+    if authorization:
+        state["proposal_authorization"] = authorization
+    else:
+        state.pop("proposal_authorization", None)
 
 
 def register_building_audit(state, state_path, worktree, report, artifact, revising):
@@ -875,7 +1130,7 @@ def register_building_audit(state, state_path, worktree, report, artifact, revis
         old_report = state["evidence"]["building_audit"][0]
         previous_audits.append(old_report)
     runtime.distinct_file(report, [*historical_reports, *previous_audits], "formal Building Audit")
-    previous_audits.extend(old for item in history if "proposal_return" in item
+    previous_audits.extend(old for item in history if "proposal_return" in item or "building_repair" in item
                            for old in item["evidence"].get("building_audit", []))
 
     plan = state["refs"]["build_plan"]
@@ -1003,9 +1258,17 @@ def _main(args, path):
         return
     current = state["status"]
     root=path.parent
-    if current == "proposal" and state.get("runtime_history"):
+    if current == "proposal" and (state.get("runtime_history") or state.get("building_history")):
         if args.action == "status":
+            state["next_allowed_actions"] = controller_actions(state, current)
             print(json.dumps(state, ensure_ascii=True, indent=2))
+            return
+        if args.action == "allowed" and (args.allowed_action or args.value) == "rebind_authorized_node":
+            if "rebind_authorized_node" not in controller_actions(state, current):
+                raise SystemExit("action not allowed: rebind_authorized_node")
+            import sdd_auto
+            sdd_auto.derive_authorization(state, state["refs"]["build_plan"], require_current_scope=False)
+            print(json.dumps({"allowed": True, "action": "rebind_authorized_node", "state": current}))
             return
         if args.action != "proposal-rebind":
             raise SystemExit("Runtime return to Proposal requires proposal-rebind with fresh Spec approval")
@@ -1022,25 +1285,38 @@ def _main(args, path):
         print(state["status"])
         return
     validate_evidence(state)
+    if args.action == "building-return":
+        try:
+            return_building_to_proposal(args, state, path)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise SystemExit(f"invalid Building return evidence: {exc}") from None
+        write(path, state)
+        sync_manifests(root, state)
+        with (root / "events.jsonl").open("a", encoding="utf-8") as events:
+            events.write(json.dumps({"action": "building-return", "to": state["status"],
+                                     "timestamp": datetime.now(timezone.utc).isoformat()}) + "\n")
+        print(state["status"])
+        return
     if state.get("runtime") and current in {"final_chain_audit_pending", "final_chain_audit_gate"}:
         import runtime_harness
 
         current = runtime_harness.project(state["runtime"])
         state.update(status=current, phase=_phase(current, runtime=True), next_allowed_actions=NEXT[current])
-    if state.get("runtime"):
-        state["next_allowed_actions"] = runtime_actions(state["runtime"], current)
+    if current in BUILDING_RETURN_STATES - {"user_decision_pending"} or state.get("runtime"):
+        state["next_allowed_actions"] = controller_actions(state, current)
     if args.action.startswith("runtime-"):
         import runtime_harness
 
         def save_runtime(event):
             data = state["runtime"]
             target = runtime_harness.project(data)
-            state.update(status=target, phase=_phase(target, runtime=True),
-                         next_allowed_actions=runtime_actions(data, target))
+            state.update(status=target, phase=_phase(target, runtime=True))
             data["status"] = target
             if data.get("return_stage") in {"Building", "Proposal"}:
-                archive_building_cycle(root, state, data)
+                archive_building_cycle(root, state, data["contract"]["run_id"],
+                                       to_proposal=data["return_stage"] == "Proposal")
                 state.setdefault("runtime_history", []).append(state.pop("runtime"))
+            state["next_allowed_actions"] = controller_actions(state, target)
             write(path, state)
             sync_manifests(root, state)
             with (root / "events.jsonl").open("a", encoding="utf-8") as events:
@@ -1089,6 +1365,7 @@ def _main(args, path):
                 )
             except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
                 raise SystemExit(f"invalid Building gate evidence: {exc}") from None
+            state["next_allowed_actions"] = controller_actions(state, current)
             write(path, state)
             sync_manifests(root, state)
             print("gate passed")
@@ -1157,7 +1434,9 @@ def _main(args, path):
     if args.action == "allowed":
         action=args.allowed_action or args.value
         if not action: raise SystemExit("allowed requires --action ACTION")
-        allowed=state["next_allowed_actions"] if state.get("runtime") else NEXT.get(current, [])
+        allowed=controller_actions(state, current)
+        if current == "user_decision_pending" and "runtime" not in state:
+            allowed = [*allowed, "return_proposal"]
         if action not in allowed: raise SystemExit(f"action not allowed: {action} (allowed: {', '.join(allowed)})")
         if action == "create_building_audit":
             require_overall_review(state["evidence"].get("building_audit_pending", []))
@@ -1226,7 +1505,7 @@ def _main(args, path):
         if target == "building_audit_gate": state["evidence"]["building_audit"] = records
     state["status"] = target
     state["phase"] = _phase(target)
-    state["next_allowed_actions"] = NEXT.get(target,[])
+    state["next_allowed_actions"] = controller_actions(state, target)
     task_id = state.get("task_id")
     if (target in {"task_review_pending", "fix_round_pending", "re_review_pending", "task_complete",
                    "user_decision_pending"} and task_id in state.get("tasks", {})):

@@ -23,10 +23,13 @@ Build Plan 记录目标、源数据、算法概括、拟得到的输出、项目
 2. 与用户讨论目标、源数据、边界、算法方向和输出。
 3. 按模板生成或更新 Build Plan，在「目标与边界」写明 `功能单元 Git 根目录` 的绝对路径。若用户给的是上层目录，定位本轮实际开发的子目录。
 4. 按模板生成本轮 Task MD，并在 Build Plan 中索引。任务清单、Runtime 执行图和验收节点只登记本轮任务、步骤及节点。前轮 ID 用于追溯链接，跨轮产物在本轮作为输入说明。若承接前轮，在 Build Plan「目标与边界」汇总继承依据、本轮变化和重验范围。在关联 Task MD「上下游影响」链接具体的前轮 Proposal／Task、复用产物及对应验收记录，保留现有下游影响说明。复用前核对产物和验收状态，仍待验收的产物保持待验收。Building 收尾准备本轮 Runtime 合同时，把已验收并获准复用的前轮产物登记为合同输入，随合同一起接受 Building Audit。
-5. 写完或修改规格后，立即调用 Harness 的 [`proposal-review`](sdd-harness.md#proposal-规格审查)，一次校验 Build Plan、全部索引任务、AC、结构化路径和无环依赖图，并取得下一步动作。分批计划按「阶段性验收节点」表细化当前批次，保留后续批次的 Task Spec 草案。批准回执以 `batch_id` 绑定当前批次。
+5. 写完或修改规格后，立即调用 Harness 的 [`proposal-review`](sdd-harness.md#proposal-规格审查)，一次校验 Build Plan、全部索引任务、AC、结构化路径和无环依赖图，并取得下一步动作。按「阶段性验收节点」表编写对应 Task Spec。后续实验依赖前期结果时，在计划和 Task MD 写明可据结果执行的决策条件、允许范围及必须返 Proposal 的情况。
 6. 若返回 `dispatch_proposal_reviewer`，在同一轮派发未参与起草的子 Agent，无需用户提醒。使用返回的提示词、`review_key`、Build Plan 和待批准的 Task MD，附用户已确认的决定。派发时省略 `model`，使用 Harness 返回的 `reasoning_effort`。将 Reviewer 的结论用 `proposal-review --evidence` 登记。
 7. 若 Harness 返回 `revise_proposal`，按已明确的依据补齐规格。需由用户决定时，呈现具体问题、选项和取舍。将细化决定写回规格，重新校验，并在同一轮通过 Harness 派发复审。
-8. 仅在 Harness 返回 `present_spec_gate` 时，呈现文件、版本编号、结构校验结果、独立审查结论和将初始化或复用 Git 的绝对路径，等待用户批准。更换该路径属于计划实质变更，须重新批准。若同一功能单元的不同 Proposal 要并行进入 Building 或 Runtime，为每轮确认独立分支和工作树，将获批工作树的绝对路径登记为 `worktree_path`。草案阶段只规划执行位置。
+8. 当前范围的独立规格审查通过、Harness 返回 `present_spec_gate` 后，向用户展示规格、版本、审查结论和拟使用 Git 路径，并询问执行模式。
+   - `auto`：完整 Build Plan 和全部 Task MD 均须定稿，使用 `proposal-review` 逐一审查计划中的建设批次（无分批计划审查全范围）。所有范围返回 `present_spec_gate` 后，用户一次明确批准完整版本、允许的运行范围、执行环境及执行模式，批准本轮在已确定条件内自动推进与返工。
+   - `manual`：按现行范围的 `present_spec_gate` 取得用户批准，后续批次可保留待定稿规格并在交接时另行批准。
+   将选择写入 Build Plan 「批准」部分的 `execution_mode` 和初始批准 JSON。后续同一 Proposal 默认沿用原执行模式。用户如需在当前执行中途切换，先在可合法返回的状态按 Harness 规则返回 Proposal；亦可在正常建设批次交接时重新选择并登记。切换模式须由用户明确批准新回执，绑定修订后的 Build Plan 和当前模式要求的 Task MD 范围。已登记的原授权与历史裁决保留，未经用户重新批准不得变更执行模式。更换获批 Git 路径属于计划实质变更，须重新批准。若同一功能单元的不同 Proposal 要并行进入 Building 或 Runtime，为每轮确认独立分支和工作树，将获批工作树的绝对路径登记为 `worktree_path`。草案阶段只规划执行位置。
 
 ## 路径及验收节点
 
@@ -38,7 +41,7 @@ Build Plan 记录目标、源数据、算法概括、拟得到的输出、项目
 
 ## 门禁
 
-当前 Build Plan 与本轮待批准 Task MD 须通过 Harness 格式校验和独立规格审查，再由用户批准该版本。审查结论随版本呈现在对话中。草案修改后按受影响范围复审。Proposal 期间只读检查仓库状态，Git 初始化留在 Building。
+Build Plan 与当前模式要求的全部待批准 Task MD 须通过 Harness 格式校验和独立规格审查，再由用户批准该版本及执行模式。审查结论随版本呈现在对话中。草案修改后按受影响范围复审。Proposal 期间只读检查仓库状态，Git 初始化留在 Building。
 
 ## Proposal 轮次与修订
 

@@ -28,7 +28,8 @@ def review_target(unit, plan_path, tasks, scope):
     plan_path = Path(plan_path)
     target = {
         "build_plan": str(plan_path),
-        "build_plan_sha256": reviewed_fingerprint(plan_path, "批准", "decision"),
+        "build_plan_sha256": reviewed_fingerprint(plan_path, "批准", "decision",
+                                                  optional_fields=("approved_by", "approved_at", "execution_mode")),
         "tasks": {
             task_id: {
                 "path": str(task["path"]),

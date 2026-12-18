@@ -63,18 +63,19 @@ class BatchedScenario(Scenario):
             "approved_at": approved_at or now(), "user_message_ref": message_ref or f"user-spec-{batch}",
         })
 
-    def build(self, batch, task_id, *, denied_message_ref=None, reject_worktree_report=False, legacy_report=False,
-              audit_denied=None):
+    def build(self, batch, task_id, *, denied_message_ref=None, initialize=True, audit_suffix="",
+              reject_worktree_report=False, legacy_report=False, spec_approval_ref=None, audit_denied=None,
+              assessment="PASS", limitations=None, return_stage=None, register_gate=True, overall_verdict="PASS"):
         self.batch = batch
-        self.directory = self.state.parent.relative_to(self.root) / "building" / batch
-        self.runtime_dir = self.state.parent.relative_to(self.root) / "runtime" / batch
+        self.directory = self.state.parent.relative_to(self.root) / "building" / (batch + audit_suffix)
+        self.runtime_dir = self.state.parent.relative_to(self.root) / "runtime" / (batch + audit_suffix)
         spec = self.tasks[task_id]
         self.cli("register-task", task_id, "--action", "resume_or_redispatch_implementer", "--evidence", spec)
         base = git(self.root, "rev-parse", "HEAD").stdout.strip()
         script = self.file("scripts/build/" + ("main.py" if batch == "B01" or self.shared_entry else "next.py"),
                            "import pathlib, sys\nsource, target = map(pathlib.Path, sys.argv[1:])\n"
                            "target.write_text(source.read_text() + '!')\n"
-                           f"# Building batch {batch}\n")
+                           f"# Building batch {batch}{audit_suffix}\n")
         git(self.root, "add", script)
         git(self.root, "commit", "--quiet", "-m", f"build {batch}")
         head = git(self.root, "rev-parse", "HEAD").stdout.strip()
@@ -82,12 +83,12 @@ class BatchedScenario(Scenario):
             ("task_review_pending", f"Task {task_id}\nStatus: DONE\nCommit: {head}\nTDD Evidence"),
             ("task_complete", f"Task {task_id}\nReviewed HEAD: {head}\nVerdict: PASS"),
             ("final_review_pending", None),
-            ("building_audit_pending", f"Overall Review\nHEAD: {head}\nVerdict: PASS"),
+            ("building_audit_pending", f"Overall Review\nHEAD: {head}\nVerdict: {overall_verdict}"),
         ):
             evidence = ["--evidence", self.file(self.directory / (status + ".md"), content)] if content else []
             self.cli("transition", "--to", status, *evidence)
         self.contract = {
-            "run_id": batch, "code_root": str(self.root), "code_commit": head,
+            "run_id": batch + audit_suffix, "code_root": str(self.root), "code_commit": head,
             "build_plan_sha256": fingerprint(self.plan), "task_specs": {task_id: fingerprint(spec)},
             "inputs": {"source": {"path": "input.txt", "sha256": fingerprint(self.source),
                                   "identity": "synthetic fixture", "qualification": "test fixture"}},
@@ -111,12 +112,16 @@ class BatchedScenario(Scenario):
                 step["code_inputs"] = {"runner": {"path": str(script), "sha256": fingerprint(script)}}
                 step["command"][1] = "{code:runner}"
         report = (TEMPLATES / "building-audit-report.md").read_text(encoding="utf-8")
-        report = report.replace("<当前审计 ID>", "building-" + batch).replace(
-            "assessment: PASS | PASS_WITH_NOTES | CHANGES_REQUIRED | BLOCKED", "assessment: PASS")
-        report = report.replace("`limitations: []`（填写用户需接受的限制，使用 JSON 字符串数组）", "`limitations: []`")
+        report = report.replace("<当前审计 ID>", "building-" + batch + audit_suffix).replace(
+            "assessment: PASS | PASS_WITH_NOTES | CHANGES_REQUIRED | BLOCKED", f"assessment: {assessment}")
+        limitations = limitations or []
+        report = report.replace("`limitations: []`（填写用户需接受的限制，使用 JSON 字符串数组）",
+                                f"`limitations: {json.dumps(limitations, ensure_ascii=False)}`")
         report = report.replace("| | | | | |\n\n## 审计门禁记录", f"{AUDIT_ROW.replace('T01', task_id)}\n\n## 审计门禁记录")
+        if return_stage is not None:
+            report += f"\n- `return_stage: {return_stage}`\n"
         contract_path = self.attachment("contract", self.contract)
-        relative_report = Path(f"audits/building/{batch}.md")
+        relative_report = Path(f"audits/building/{batch}{audit_suffix}.md")
         if reject_worktree_report:
             for invalid in (self.root / relative_report, self.unit / relative_report.parent / "nested" / relative_report.name):
                 misplaced = self.file(invalid, report)
@@ -140,6 +145,8 @@ class BatchedScenario(Scenario):
             if audit_denied:
                 assert self.state.read_bytes() == before
                 return
+        if not register_gate:
+            return
         gate = self.file(self.directory / "gate.json", {
             "ledger": str(self.file(self.directory / "progress.md",
                                     f"Task {task_id}: complete (commits {base}..{head}, review clean) · {fingerprint(spec)}")),
@@ -148,18 +155,21 @@ class BatchedScenario(Scenario):
         })
         self.cli("gate", "--evidence", gate)
         self.building = {
-            "audit_id": "building-" + batch, "report_sha256": fingerprint(report_path), "assessment": "PASS",
+            "audit_id": "building-" + batch + audit_suffix, "report_sha256": fingerprint(report_path), "assessment": assessment,
             **{key: self.contract[key] for key in ("code_commit", "build_plan_sha256", "task_specs")},
             "contract_sha256": fingerprint(contract_path), "report_presented_at": now(),
-            "accepted_at": now(), "acceptance_ref": f"user-building-{batch}", "spec_approval_ref": f"user-spec-{batch}",
-            "audit_user_decision": "accepted", "accepted_audit_id": "building-" + batch,
-            "limitations": [], "accepted_limitations": [],
+            "accepted_at": now(), "acceptance_ref": f"user-building-{batch}{audit_suffix}",
+            "spec_approval_ref": spec_approval_ref or ("user-revised-B02" if audit_suffix else f"user-spec-{batch}"),
+            "audit_user_decision": "accepted", "accepted_audit_id": "building-" + batch + audit_suffix,
+            "limitations": limitations, "accepted_limitations": limitations,
         }
         if denied_message_ref:
             stale = {**self.building, "acceptance_ref": denied_message_ref}
             self.cli("runtime-init", "--artifact", contract_path, "--evidence",
                      self.attachment("building-stale", stale), denied="already used")
-        self.cli("runtime-init", "--artifact", contract_path, "--evidence", self.attachment("building", self.building))
+        if initialize:
+            self.cli("runtime-init", "--artifact", contract_path,
+                     "--evidence", self.attachment("building", self.building))
 
     def attachment(self, name, data):
         return self.file(self.runtime_dir / "evidence" / (name + ".json"), data)
@@ -171,20 +181,24 @@ class BatchedScenario(Scenario):
         })
         self.cli("runtime-authorize", "--evidence", evidence, denied=denied)
 
-    def run_and_review(self, step, actor="executor"):
+    def run_and_review(self, step, actor="executor", *, route=None):
         attempt = self.cli("runtime-run", step, "--actor", actor)
         ac = self.contract["steps"][step]["acs"][0]
-        fields = {"step_run_hash": attempt["step_run_hash"], "verdict": "PASS", "return_stage": "none",
-                  "ac_statuses": json.dumps({ac: "PASS"})}
-        report = self.file(self.runtime_dir / "reviews" / (step + ".md"), "# Runtime Task Review\n" +
+        verdict = "CHANGES_REQUIRED" if route else "PASS"
+        ac_statuses = {ac: verdict}
+        fields = {"step_run_hash": attempt["step_run_hash"], "verdict": verdict, "return_stage": route or "none",
+                  "ac_statuses": json.dumps(ac_statuses)}
+        tag = step if attempt["attempt"] == 1 else f"{step}-r{attempt['attempt']:02d}"
+        report = self.file(self.runtime_dir / "reviews" / (tag + ".md"), "# Runtime Task Review\n" +
                            "\n".join(f"- `{key}: {value}`" for key, value in fields.items()))
-        self.cli("runtime-review", step, "--evidence", self.attachment("review-" + step, {
-            "step_run_hash": attempt["step_run_hash"], "reviewer": "step-reviewer", "verdict": "PASS",
-            "acs": {ac: "PASS"}, "route": None, "report": str(report),
+        self.cli("runtime-review", step, "--evidence", self.attachment("review-" + tag, {
+            "step_run_hash": attempt["step_run_hash"], "reviewer": "step-reviewer", "verdict": verdict,
+            "acs": ac_statuses, "route": route, "report": str(report),
         }))
         return attempt
 
-    def audit_scope(self, name, *, auditor="independent-auditor", denied=None, reject_worktree_report=False):
+    def audit_scope(self, name, *, auditor="independent-auditor", denied=None, reject_worktree_report=False,
+                    assessment="PASS", limitations=None, route=None, report_suffix=""):
         if name != "final_chain":
             self.cli("runtime-report", name)
         scope = self.cli("runtime-scope", name)
@@ -198,14 +212,16 @@ class BatchedScenario(Scenario):
         report = report.replace("audit_scope: milestone | final_chain", f"audit_scope: {scope['audit_scope']}")
         report = report.replace("runtime_audit_id: <当前审计 ID>", f"runtime_audit_id: {scope['audit_id']}")
         report = report.replace("runtime_audit_status: PASS | PASS_WITH_NOTES | CHANGES_REQUIRED | BLOCKED",
-                                "runtime_audit_status: PASS")
-        report = report.replace("return_stage: Proposal | Building | Runtime | none", "return_stage: none")
-        report = report.replace("`limitations: []`（将接受范围内的限制写为 JSON 字符串数组，单独成行）", "`limitations: []`")
-        relative_report = Path("audits/runtime") / (name + ".md")
+                                f"runtime_audit_status: {assessment}")
+        report = report.replace("return_stage: Proposal | Building | Runtime | none", f"return_stage: {route or 'none'}")
+        limitations = limitations or []
+        report = report.replace("`limitations: []`（将接受范围内的限制写为 JSON 字符串数组，单独成行）",
+                                f"`limitations: {json.dumps(limitations, ensure_ascii=False)}`")
+        relative_report = Path("audits/runtime") / (name + report_suffix + ".md")
         report_path = self.file(self.unit / relative_report, report)
         receipt = {
             "scope_hash": scope["scope_hash"], "auditor": auditor, "report": str(report_path),
-            "report_sha256": fingerprint(report_path), "assessment": "PASS", "limitations": [], "route": None,
+            "report_sha256": fingerprint(report_path), "assessment": assessment, "limitations": limitations, "route": route,
         }
         if reject_worktree_report:
             misplaced = self.file(relative_report, report)
@@ -214,7 +230,7 @@ class BatchedScenario(Scenario):
                      self.attachment("misplaced-" + name, {**receipt, "report": str(misplaced)}),
                      denied="formal Runtime Audit")
             assert self.state.read_bytes() == before
-        return self.cli("runtime-audit", name, "--evidence", self.attachment("audit-" + name, receipt), denied=denied)
+        return self.cli("runtime-audit", name, "--evidence", self.attachment("audit-" + name + report_suffix, receipt), denied=denied)
 
     def accept_scope(self, name, audit, *, denied=None, message_ref=None):
         self.cli("runtime-accept", name, "--evidence", self.attachment("accept-" + name, {

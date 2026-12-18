@@ -30,7 +30,7 @@ Task Review / Re-review：[TASK_REVIEW_FILES]
 7. 是否存在必须返回 Proposal、Building 或 Runtime 的问题。
 8. 按审查基线到当前 HEAD 的 Git 差异核对入口是否符合 Build Plan 声明，新脚本是否位于获批目录。
 
-正式报告按模板将身份和门禁字段各写成独立一行。完整文件指纹交由协调者登记到 Building 门禁证据及 Manifest。正文保留任务、审计编号及审批字段。limitations 使用 JSON 字符串数组。
+正式报告按模板将身份和门禁字段各写成独立一行。auto 模式同样由 Reviewer 完成独立审查，报告限制由协调者保留，真实裁决来源由 Harness 登记。完整文件指纹交由协调者登记到 Building 门禁证据及 Manifest。正文保留任务、审计编号及审批字段。limitations 使用 JSON 字符串数组。失败报告按模板另写 `return_stage`，明确已批准方案内的实现缺陷、需改变规格或需用户裁决的返回路径。
 
 整体初审在 SDD 临时目录写技术审查记录。以 `# Overall Review` 开头，分别写一行 `HEAD: [HEAD_SHA]`（完整提交 SHA）及 `Verdict: PASS` 或 `Verdict: CHANGES_REQUIRED`，并附审查证据。正式审计读取当前 HEAD 的整体审查证据。有整体返工时，使用同格式的整体返工复审记录，并保留初审。整体审查为 `CHANGES_REQUIRED` 时，正式审计只能评定为 `CHANGES_REQUIRED` 或 `BLOCKED`，提交用户裁决。正式审计模式按 templates/building-audit-report.md 的六个章节和门禁字段输出：
 1. 审查对象
