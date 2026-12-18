@@ -99,8 +99,8 @@ Runtime 步骤与 Build Task 分开编号。每个步骤必须说明输入、输
 ## 批准
 
 - decision: pending（pending / approved / rejected）
-- execution_mode: manual
+- execution_mode: auto
 - approved_by：
 - approved_at：
 
-规格与独立审查完成后询问用户选择 auto 或 manual。auto 需明确批准全计划的任务、运行步骤、数据资格与执行环境范围。manual 可在后续建设批次按需要补齐并取得用户批准。
+新 Proposal 默认 auto；如用户选择 manual，则将本字段改为 manual。规格与独立审查完成后，和规格批准一起确认执行模式。auto 需明确批准全计划的任务、运行步骤、数据资格与执行环境范围。manual 可在后续建设批次按需要补齐并取得用户批准。

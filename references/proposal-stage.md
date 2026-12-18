@@ -26,10 +26,10 @@ Build Plan 记录目标、源数据、算法概括、拟得到的输出、项目
 5. 写完或修改规格后，立即调用 Harness 的 [`proposal-review`](sdd-harness.md#proposal-规格审查)，一次校验 Build Plan、全部索引任务、AC、结构化路径和无环依赖图，并取得下一步动作。按「阶段性验收节点」表编写对应 Task Spec。后续实验依赖前期结果时，在计划和 Task MD 写明可据结果执行的决策条件、允许范围及必须返 Proposal 的情况。
 6. 若返回 `dispatch_proposal_reviewer`，在同一轮派发未参与起草的子 Agent，无需用户提醒。使用返回的提示词、`review_key`、Build Plan 和待批准的 Task MD，附用户已确认的决定。派发时省略 `model`，使用 Harness 返回的 `reasoning_effort`。将 Reviewer 的结论用 `proposal-review --evidence` 登记。
 7. 若 Harness 返回 `revise_proposal`，按已明确的依据补齐规格。需由用户决定时，呈现具体问题、选项和取舍。将细化决定写回规格，重新校验，并在同一轮通过 Harness 派发复审。
-8. 当前范围的独立规格审查通过、Harness 返回 `present_spec_gate` 后，向用户展示规格、版本、审查结论和拟使用 Git 路径，并询问执行模式。
+8. 当前范围的独立规格审查通过、Harness 返回 `present_spec_gate` 后，向用户展示规格、版本、审查结论和拟使用 Git 路径，并明确本轮默认采用 `auto`，用户可选择 `manual`；与规格批准一并确认，无需单独询问默认选项。
    - `auto`：完整 Build Plan 和全部 Task MD 均须定稿，使用 `proposal-review` 逐一审查计划中的建设批次（无分批计划审查全范围）。所有范围返回 `present_spec_gate` 后，用户一次明确批准完整版本、允许的运行范围、执行环境及执行模式，批准本轮在已确定条件内自动推进与返工。
    - `manual`：按现行范围的 `present_spec_gate` 取得用户批准，后续批次可保留待定稿规格并在交接时另行批准。
-   将选择写入 Build Plan 「批准」部分的 `execution_mode` 和初始批准 JSON。后续同一 Proposal 默认沿用原执行模式。用户如需在当前执行中途切换，先在可合法返回的状态按 Harness 规则返回 Proposal；亦可在正常建设批次交接时重新选择并登记。切换模式须由用户明确批准新回执，绑定修订后的 Build Plan 和当前模式要求的 Task MD 范围。已登记的原授权与历史裁决保留，未经用户重新批准不得变更执行模式。更换获批 Git 路径属于计划实质变更，须重新批准。若同一功能单元的不同 Proposal 要并行进入 Building 或 Runtime，为每轮确认独立分支和工作树，将获批工作树的绝对路径登记为 `worktree_path`。草案阶段只规划执行位置。
+   起草时在 Build Plan「批准」部分写入 `execution_mode: auto`，用户选择 manual 时更新为 manual。批准 JSON 必须登记对应模式。后续同一 Proposal 默认沿用原执行模式。用户如需在当前执行中途切换，先在可合法返回的状态按 Harness 规则返回 Proposal；亦可在正常建设批次交接时重新选择并登记。切换模式须由用户明确批准新回执，绑定修订后的 Build Plan 和当前模式要求的 Task MD 范围。已登记的原授权与历史裁决保留，未经用户重新批准不得变更执行模式。更换获批 Git 路径属于计划实质变更，须重新批准。若同一功能单元的不同 Proposal 要并行进入 Building 或 Runtime，为每轮确认独立分支和工作树，将获批工作树的绝对路径登记为 `worktree_path`。草案阶段只规划执行位置。
 
 ## 路径及验收节点
 

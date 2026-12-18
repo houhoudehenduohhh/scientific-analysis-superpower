@@ -9,6 +9,19 @@ from test_proposal_paths import proposal_review, replace
 from test_unit_git import git, hash_file
 
 
+def test_new_plan_defaults_to_auto_and_legacy_plan_stays_manual(monkeypatch):
+    from test_sdd_harness import SCRIPT
+
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    from sdd_auto import execution_mode
+
+    template = SCRIPT.parents[3] / "templates" / "build-plan.md"
+    content = template.read_text(encoding="utf-8")
+    assert execution_mode(content) == "auto"
+    assert execution_mode(content.replace("execution_mode: auto", "execution_mode: manual")) == "manual"
+    assert execution_mode(content.replace("- execution_mode: auto", "")) == "manual"
+
+
 def review_pass(plan, scope, output):
     query = proposal_review(plan, scope)
     assert query.returncode == 0, query.stderr
@@ -54,6 +67,11 @@ def test_auto_proposal_requires_complete_reviews_and_immutable_full_authorizatio
     arguments = ["--build-plan", case.plan]
     case.cli("init", *arguments, "--evidence", partial_receipt,
              spec_review_fixture=False, denied="all indexed Task MD fingerprints")
+    missing_mode = case.file(".tmp/no-mode-approval.json", {
+        key: value for key, value in approval.items() if key != "execution_mode"
+    })
+    case.cli("init", *arguments, "--evidence", missing_mode,
+             spec_review_fixture=False, denied="execution_mode must match")
     manual_receipt = case.file(".tmp/manual-approval.json", {**approval, "execution_mode": "manual"})
     case.cli("init", *arguments, "--evidence", manual_receipt,
              spec_review_fixture=False, denied="execution_mode must match")
