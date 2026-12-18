@@ -47,7 +47,7 @@ SDD 在当前建设范围内的任务全部完成后执行整体 Review。初审
 
 ## 执行模式与门禁
 
-- **Spec Gate：**规格完成独立审查后向用户询问 auto 或 manual。auto 逐批审查全部 Task MD，取得用户对完整规格、范围及执行模式的一次明确批准。manual 按当前范围逐批批准。旧账本默认 manual。
+- **Spec Gate：**新 Proposal 默认 auto，用户可选择 manual；在规格批准时一并确认执行模式。auto 逐批审查全部 Task MD，取得用户对完整规格、范围及执行模式的一次明确批准。manual 按当前范围逐批批准。旧账本默认 manual。
 - **Building Audit Gate：**两种模式均要求正式报告和 Runtime 合同绑定当前审查版本。auto 由 Harness 根据 Proposal 授权接受 `PASS` 或 `PASS_WITH_NOTES`，登记运行授权。manual 等待用户接受本版报告及限制，再取得运行授权。
 - **Runtime 节点门禁：**两种模式均要求当前节点独立审计。auto 对 `PASS` 或 `PASS_WITH_NOTES` 自动登记验收，技术缺陷按审查路由限额返工。manual 取得用户裁决。通过的节点才能归档发布并解锁后续节点。所有限制随最终交付说明提供。
 

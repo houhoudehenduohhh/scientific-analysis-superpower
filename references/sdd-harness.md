@@ -39,7 +39,7 @@ python <Harness路径> proposal-review <PLAN> [<当前批次 ID>] --evidence <re
 
 ## 功能单元 Git 初始化
 
-Proposal 校验本轮 Build Plan 并呈现其中的 `功能单元 Git 根目录`。获批后，协调者在获批功能单元下按本轮计划保存批准记录，例如 `.tmp/sdd/build_plan_p02/spec-approval-01.json`。批准 JSON 包含 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区）、`user_message_ref`（真实用户批准消息）和 `execution_mode`（与 Build Plan 批准部分一致）。
+Proposal 校验本轮 Build Plan 并呈现其中的 `功能单元 Git 根目录`。获批后，协调者在获批功能单元下按本轮计划保存批准记录，例如 `.tmp/sdd/build_plan_p02/spec-approval-01.json`。批准 JSON 包含 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区）、`user_message_ref`（真实用户批准消息）和 `execution_mode`（与 Build Plan 批准部分一致）。新 Proposal 的 Build Plan 默认显式声明 auto，用户可选择 manual；旧回执缺少模式字段时沿用 manual，以保留既有授权范围。
 - manual 绑定当前范围 Task MD，分批计划写入 `batch_id`。后续批次或修订使用新的批准回执。
 - auto 绑定完整计划和所有 Task MD 的最终 SHA-256；需逐一登记全部建设批次独立规格审查通过，也可按当前无分批计划的全范围审查登记。指定 `batch_id` 时须对应当前可进入的范围。Harness 保存原始批准证据为 `proposal_authorization`，每个建设范围使用获批的对应任务范围。旧计划和回执未声明模式时按 manual 处理。
 
