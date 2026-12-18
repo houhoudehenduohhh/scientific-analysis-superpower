@@ -4,6 +4,8 @@
 
 根目录的 [SKILL.md](SKILL.md) 是调度入口：它根据现有 Spec、Git 提交、审计报告和用户裁决判断当前阶段，按需读取对应模块。本 README 介绍流程；实际执行以 `SKILL.md`、`references/` 和 `templates/` 为准。
 
+Specs 定稿并通过独立规格审查后，用户选择 `auto` 或 `manual`。auto 一次批准完整计划与任务范围，由 Harness 自动登记通过的独立审计、运行授权和技术返工，持续到 Runtime Finish。manual 按阶段逐一人工裁决。改变已批准方案或超过返工上限时仍需人工介入。切换执行模式须在返回 Proposal 或正常建设批次交接时重新取得用户批准。
+
 ## 流程一览
 
 ```mermaid
@@ -12,16 +14,18 @@ flowchart TD
     SG -- 修改方案 --> P
     SG -- 批准 --> B[Building / SDD<br/>逐任务 TDD、实现、审查与复审]
     B --> BA[Building Audit<br/>独立审查完整分支]
-    BA --> BAG{Building Audit Gate<br/>用户接受当前审计并授权运行?}
+    BA --> BAG{Building Audit Gate<br/>通过审计与登记授权?}
     BAG -- 科学方案或数据资格变化 --> P
     BAG -- 代码返工 --> B
     BAG -- 接受并授权 --> R[Runtime 步骤<br/>运行、自动独立审查、至多五轮修复复审]
     R --> RA[节点 Runtime Audit<br/>整体初审及至多一次集中修复复审]
-    RA --> RAG{节点门禁<br/>用户接受该节点结果?}
+    RA --> RAG{节点门禁<br/>通过审计与登记接受?}
     RAG -- 运行条件问题 --> R
     RAG -- 代码问题 --> B
     RAG -- 科学方案问题 --> P
-    RAG -- 接受且后续已授权 --> R
+    RAG -- 同批后续节点获授权 --> R
+    RAG -- auto：下一已授权建设批次 --> B
+    RAG -- manual：下一建设批次 --> P
     RAG -- 全部节点接受 --> F[Runtime Finish<br/>交付已审结果]
 ```
 
@@ -29,9 +33,9 @@ flowchart TD
 |---|---|---|
 | **Proposal** | 讨论研究目标、源数据、边界和算法方向，生成 Build Plan、Task MD 及无环 Runtime 步骤图。 | 本轮 `specs/proposal-<序号>-<主题>/` 下的 Build Plan 和 Task MD。停在 **Spec Gate**，等待用户批准当前版本。 |
 | **Building / SDD** | 在隔离的 Git 工作区按计划逐任务执行 TDD、实现、提交、独立 Task Review 和必要的修复复审。 | 代码、测试、临时技术账本及每任务一份人工验收报告；完成后进行完整分支审查。 |
-| **Building Audit** | 一名独立 Reviewer 追溯 Spec、Plan、代码、测试及任务审查，形成正式报告。 | `audits/building/` 下的报告绑定当前提交，汇总并链接各任务人工报告；停在 **Building Audit Gate**。 |
+| **Building Audit** | 一名独立 Reviewer 追溯 Spec、Plan、代码、测试及任务审查，形成正式报告。 | `audits/building/` 下的报告绑定当前提交，汇总并链接各任务人工报告；按执行模式在 **Building Audit Gate** 登记接受或等待用户裁决。 |
 | **Runtime** | 按获准的步骤图执行；每步自动独立审查，运行条件问题最多五轮修复复审。 | 正式结果、运行日志及 SDD 工作区的逐步事实记录。只有经独立审查的步骤才能解锁同节点依赖。 |
-| **Runtime Audit** | 每个验收节点独立审查，用户在对话看结果和结论后裁决。 | `audits/runtime/` 留存绑定 `run_hash` 的节点报告。全部节点接受后进入 Runtime Finish。 |
+| **Runtime Audit** | 每个验收节点独立审查，auto 自动登记通过，manual 由用户裁决。 | `audits/runtime/` 留存绑定 `run_hash` 的节点报告。全部节点接受后进入 Runtime Finish。 |
 | **Runtime Finish** | 整理已获接受的结果、复现信息、解释边界和限制。 | `reports/` 下的最终交付说明；不新增计算。 |
 
 ## SDD 怎样开发一个任务
@@ -42,7 +46,7 @@ Build Plan 索引独立 Task MD，并记录任务边界与运行依赖。前轮�
 2. 从 Build Plan 提取 **Task N brief**，派独立实现 Agent。按 TDD 先用有独立依据的预期写失败测试，再做最小实现、重构、自查和 Git 提交。
 3. 用任务开始时的 `BASE` 到当前 `HEAD` 生成完整 diff 包。独立 Task Reviewer 分别判断任务契约符合性与代码质量。
 4. 有问题时由实现者修复并提交；Re-review 核对原发现和修复差异。最多五轮，仍有实质问题则停下交用户裁决。任务审查通过后，按批准的 AC 生成一份人工验收报告。
-5. 所有任务完成后，先对**整个分支**做独立初审；可修复的实现缺陷最多集中修复一次并局部复审。核对受修复影响的验收证据后，生成带任务验收索引的正式 Building Audit；用户接受报告前不进入正式运行。
+5. 所有任务完成后，先对**整个分支**做独立初审；可修复的实现缺陷最多集中修复一次并局部复审。核对受修复影响的验收证据后，生成带任务验收索引的正式 Building Audit；正式运行前须核验通过的审计和当前合同并按执行模式登记接受。
 
 `pytest` 验证具体行为，语法／导入检查验证代码可加载，小规模真实样本 smoke test 验证入口和实际数据接口；它们都不能单独证明正式科研结果可信。任务审查关注局部实现，Building Audit 关注跨任务与科学方案的一致性，Runtime Audit 则关注**实际运行结果**。
 
@@ -58,13 +62,14 @@ Task Review 聚焦变更以控制注意力负担；整体审查补查跨任务�
 
 ## Runtime 如何分批运行和验收
 
-Build Plan 分别列出 **Build Task** 和 **Runtime 步骤**。前者按可独立开发、测试和审查的代码工作划分；后者按正式运行的前置条件和产物排列。一个 Build Task 可以提供多个运行步骤，几个步骤也可以组成一个由用户验收的阶段性节点。步骤与节点的依赖图都不得有环；可并行的步骤不得写入同一可变产物。这个划分在 Proposal 阶段由用户审阅，不由 Agent 在运行时临时决定。
+Build Plan 分别列出 **Build Task** 和 **Runtime 步骤**。前者按可独立开发、测试和审查的代码工作划分；后者按正式运行的前置条件和产物排列。一个 Build Task 可以提供多个运行步骤，几个步骤也可以组成一个独立验收的阶段性节点。步骤与节点的依赖图都不得有环；可并行的步骤不得写入同一可变产物。这个划分在 Proposal 阶段由用户审阅，不由 Agent 在运行时临时决定。
 
 1. **步骤内自动审查。** 只执行本次获授权的步骤。每次尝试保存事实记录、输入与产物身份；独立 Reviewer 对照该步 AC 审查。运行条件问题可修复、重跑、复审，最多五轮；失败步骤的下游不得读取其产物。
-2. **阶段性节点人工验收。** 节点内所有必需步骤通过后，先做跨任务初审；获准范围内最多一次集中修复与局部复审。正式节点 Runtime Audit 绑定该节点的 `run_hash`，生成后停下等用户接受。接受节点不自动扩大后续运行授权。
-所有节点获接受后，Harness 复核各节点验收和结果版本，交付主要图表、发现与局限。
+2. **阶段性节点独立审计。** 节点内所有必需步骤通过后，先做跨任务初审；获准范围内最多一次集中修复与局部复审。正式节点 Runtime Audit 绑定该节点的 `run_hash`，生成后 auto 接受通过的审计并在原授权内推进，manual 等用户接受。
 
 返工先记录证据、批准依据、拟修改对象及受影响下游：获准的环境、传输或恢复问题留在 Runtime；修改已审代码返回 Building 并重过其审计门禁；改变源数据资格或科学方法返回 Proposal。根因不明或五轮后仍有实质问题时，停止受影响的依赖链。修复只使受影响产物及其下游审计失效，未受影响的上游结果可在核对身份后复用。
+
+所有节点获接受后，Harness 复核各节点验收和结果版本，交付主要图表、发现与局限。
 
 运行尝试、节点事实记录和步骤审查保存在 `.tmp/sdd/`。节点审计保存在 `audits/runtime/` 供追溯，验收摘要直接在对话呈现。已接受成果发布到 `results/`，`reports/` 仅保存 Runtime Finish 的阶段性结果与结果局限。
 
@@ -78,7 +83,7 @@ Build Plan 分别列出 **Build Task** 和 **Runtime 步骤**。前者按可独�
 
 结果不符合预期时，先记录事实并由 Runtime Audit 判断原因。审计报告中的“已确定”“待讨论”“本轮暂缓”与实施状态分开记录；用户决定不等于修复完成，旧审计也不能自动放行新提交或新运行。
 
-Build Plan 的开发任务与 Runtime 步骤分别编号；步骤图及节点图均不得有环。运行节点可以汇集多个 Task 的成果，Task 也可以实现多个运行步骤。自动步骤审查不设置人工门禁；正式节点审计须由用户接受。接受上游节点不自动扩大后续授权。返工按拟修改对象和实际改动核对路由，受影响的结果及下游审计失效，未受影响上游经身份核验后可复用。
+Build Plan 的开发任务与 Runtime 步骤分别编号；步骤图及节点图均不得有环。运行节点可以汇集多个 Task 的成果，Task 也可以实现多个运行步骤。自动步骤审查不设置人工门禁；正式节点审计按获批执行模式登记接受。后续执行范围受原批准约束。返工按拟修改对象和实际改动核对路由，受影响的结果及下游审计失效，未受影响上游经身份核验后可复用。
 
 ## 如何使用
 
@@ -112,13 +117,13 @@ Build Plan 的开发任务与 Runtime 步骤分别编号；步骤图及节点图
 - [SKILL.md](SKILL.md)：阶段路由、门禁及总规则。
 - [Proposal 规则](references/proposal-stage.md)、[Build Plan 模板](templates/build-plan.md)、[Task Spec 模板](templates/task-spec.md)：可执行任务计划。
 - [Building 边界](references/build-stage.md)、[SDD 模块](skills/subagent-driven-development/SKILL.md)、[Building Auditor 提示词](templates/building-auditor-prompt.md)、[Building Audit 模板](templates/building-audit-report.md)。逐任务开发证据供 Agent 恢复，正式审计的任务验收索引供人工验收。
-- [Building Audit 模板](templates/building-audit-report.md)：完整分支审计及用户逐项裁决。
+- [Building Audit 模板](templates/building-audit-report.md)：完整分支审计与裁决证据。
 - [Runtime 规则](references/runtime-stage.md)、[自动步骤审查提示词](templates/runtime-task-reviewer-prompt.md)、[Runtime Audit 规则](references/runtime-audit.md)、[Runtime Finish 规则](references/runtime-finish.md)：分批运行、逐步审查、节点审计及交付。
 - `docs/`：设计讨论和人工阅读材料，不是 Agent 的执行入口。
 
 ## 当前验证状态
 
-流程和模板已建立；Building 与 Runtime 的步骤级审查在各自五轮上限内闭环，正式审计仍由用户裁决。SDD 临时材料留存供 Agent 复查。分批 Runtime 的完整执行仍需结合功能单元验证。
+流程和模板已建立；Building 与 Runtime 的步骤级审查在各自五轮上限内闭环，正式审计按所选执行模式登记裁决。SDD 临时材料留存供 Agent 复查。自动模式的实际科研运行仍需结合功能单元验证。
 
 ## 来源与许可
 

@@ -23,6 +23,7 @@ COMMANDS = {
 PASS = {"PASS", "PASS_WITH_NOTES"}
 FAIL = {"CHANGES_REQUIRED", "BLOCKED"}
 ROUTES = {"Runtime", "Building", "Proposal", "Decision"}
+AUTO_SOURCE = "proposal_authorization"
 INTERRUPTED_EVIDENCE = "Interrupted before normal exit status could be recorded"
 RETRY_CONDITIONS = {"environment", "transport", "cache", "scheduler", "state"}
 ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
@@ -57,6 +58,16 @@ def runtime_message_refs(run, *, include_building_acceptance=True):
     return refs
 
 
+def archived_building_message_refs(state):
+    return {ref for entry in state.get("building_history", []) if "proposal_return" in entry
+            for ref in (entry["proposal_return"]["decision"]["user_message_ref"],
+                        entry["spec_approval"]["user_message_ref"])}
+
+
+def execution_scope_id(record):
+    return record.get("batch_id")
+
+
 def earlier_batched_run_message_refs(state, batch_id):
     if batch_id is None:
         return set()
@@ -65,16 +76,136 @@ def earlier_batched_run_message_refs(state, batch_id):
 
 
 def require_fresh_batch_message_ref(state, batch_id, message_ref, role, *, include_building_acceptance=True):
+    require(message_ref not in (earlier_batched_run_message_refs(state, batch_id)
+                                | archived_building_message_refs(state)),
+            f"{role} message already used by an earlier batch or Runtime cycle")
     if batch_id is None:
         return
-    require(message_ref not in earlier_batched_run_message_refs(state, batch_id),
-            f"{role} message already used by an earlier batch or Runtime cycle")
     run = state.get("runtime")
     if run is None:
         used_refs = {state["spec_approval"]["user_message_ref"]}
     else:
         used_refs = runtime_message_refs(run, include_building_acceptance=include_building_acceptance)
     require(message_ref not in used_refs, f"{role} message already used in the current batch")
+
+
+def verify_automatic_return_receipt(decision, receipt, request, kind, plan_sha):
+    verify_file(receipt)
+    recorded, _ = read_json(receipt["path"])
+    require(recorded == decision, "automatic return receipt differs from recorded decision")
+    verify_file(request)
+    submitted, _ = read_json(request["path"])
+    require(submitted.get("decision_source") == AUTO_SOURCE
+            and all(decision.get(key) == value or
+                    (key == "rerun_authorized" and kind == "runtime-return" and decision["route"] == "Runtime")
+                    for key, value in submitted.items()),
+            "automatic return differs from the original repair direction")
+    parent = decision["proposal_authorization_ref"]
+    verify_file(parent)
+    approval, _ = read_json(parent["path"])
+    require(approval.get("execution_mode") == "auto" and approval.get("build_plan_sha256") == plan_sha
+            and approval.get("user_message_ref") == decision["user_message_ref"],
+            "automatic return differs from its authorizing Proposal")
+    payload = {key: value for key, value in decision.items() if key != "decision_ref"}
+    if kind == "building-repair":
+        payload.pop("decided_at")
+        reference = digest_value({"action": kind, "decision": payload, "request": request})
+    else:
+        reference = digest_value({"kind": kind, "record": payload})
+    require(decision["decision_ref"] == "auto:" + reference, "automatic return decision identity changed")
+
+
+def verify_automatic_return_history(state):
+    for item in state.get("building_history", []):
+        repair = item.get("building_repair")
+        if not repair or repair["decision"].get("decision_source") != AUTO_SOURCE:
+            continue
+        decision = repair["decision"]
+        verify_automatic_return_receipt(decision, repair["receipt"], repair["request"],
+                                        "building-repair", item["refs"]["build_plan"]["sha256"])
+        require(decision["proposal_authorization_ref"] == item["proposal_authorization"]["receipt"]
+                and repair["report"] in item["evidence"]["building_audit"]
+                and decision["report_sha256"] == repair["report"]["sha256"],
+                "automatic Building repair differs from archived audit binding")
+        verify_file(repair["report"])
+        for record in item["evidence"].get("building_audit_pending", []):
+            verify_file(record)
+    for run in [*state.get("runtime_history", []), state.get("runtime")]:
+        if not run:
+            continue
+        for entry in run["return_decisions"]:
+            decision = entry["decision"]
+            if decision.get("decision_source") != AUTO_SOURCE:
+                continue
+            verify_automatic_return_receipt(decision, entry["receipt"], decision["direction_ref"],
+                                            "runtime-return", run["contract"]["build_plan_sha256"])
+            name = entry["scope"]
+            if name in run["steps"]:
+                attempt = next((item for item in run["steps"][name]
+                                if item.get("facts", {}).get("step_run_hash") == decision.get("step_run_hash")), None)
+                require(attempt, "automatic return no longer binds a Runtime attempt")
+                verify_review(attempt["review"])
+                review = effective_review(attempt)
+                verify_review(review)
+                original, _ = read_json(review["receipt"]["path"])
+                require(original.get("step_run_hash") == decision["step_run_hash"]
+                        and original.get("verdict") in FAIL and original.get("route") == decision["route"],
+                        "automatic return no longer binds the failed Runtime Task Review route")
+                if attempt.get("recovery_review"):
+                    for record in (review["completion"]["receipt"], review["completion"]["remote_receipt"]):
+                        verify_file(record)
+            else:
+                audits = [*run["audits"].values(), *run["archived_audits"]]
+                audit = next((record for record in audits if record["audit_id"] == decision.get("audit_id")
+                              and record["scope_hash"] == decision.get("scope_hash")), None)
+                require(audit and audit["scope"] == name, "automatic return no longer binds a Runtime Audit")
+                verify_audit(audit)
+                original, _ = read_json(audit["receipt"]["path"])
+                require(original.get("scope_hash") == audit["scope_hash"]
+                        and ((original.get("assessment") in FAIL and original.get("route") == decision["route"])
+                             or ("artifact_loss" in decision and decision["route"] == "Runtime")),
+                        "automatic return no longer binds the reviewed Runtime Audit route")
+
+
+def automatic_return_count(state, scope):
+    verify_automatic_return_history(state)
+    parent = state.get("proposal_authorization", {}).get("receipt")
+    prior = [run for run in [*state.get("runtime_history", []), state.get("runtime")]
+             if run and execution_scope_id(run) == scope]
+    count = sum(entry["decision"].get("decision_source") == AUTO_SOURCE
+                and entry["decision"].get("proposal_authorization_ref") == parent
+                for run in prior for entry in run["return_decisions"])
+    count += sum(
+        execution_scope_id(item.get("spec_approval", {})) == scope
+        and item.get("building_repair", {}).get("decision", {}).get("decision_source") == AUTO_SOURCE
+        and item.get("building_repair", {}).get("decision", {}).get("proposal_authorization_ref") == parent
+        for item in state.get("building_history", [])
+    )
+    return count
+
+
+def affected_runtime_steps(data, selected):
+    affected = set(selected)
+    for step in data["step_order"]:
+        if affected.intersection(data["contract"]["steps"][step]["needs"]):
+            affected.add(step)
+    return affected
+
+
+def automatic_return_available(state, data, *, repair_node=None):
+    parent = state.get("proposal_authorization", {}).get("receipt")
+    if not parent or data.get("return_stage") or data.get("finish") or data.get("early_finish"):
+        return False
+    if any(runs and "facts" not in runs[-1] for runs in data["steps"].values()):
+        return False
+    if automatic_return_count(state, execution_scope_id(data)) >= 5:
+        return False
+    if repair_node is None:
+        return True
+    return any(
+        all(len(data["steps"][step]) <= 5 for step in affected_runtime_steps(data, [candidate]))
+        for candidate, spec in data["contract"]["steps"].items() if spec["node"] == repair_node
+    )
 
 
 def now():
@@ -761,7 +892,7 @@ def verify_audit(audit):
 
 def step_permission(data, step):
     reopen = data["reopen"].get(step)
-    if reopen and reopen.get("is_user_authorized"):
+    if reopen and (reopen.get("is_user_authorized") or reopen.get("is_automatically_authorized")):
         return reopen
     return next((entry for entry in reversed(data["authorizations"])
                  if step in entry["approval"]["steps"]), None)
@@ -868,7 +999,7 @@ def verify_runtime_index(content, node_ids, steps):
     require(indexed(identifiers, 0) and indexed(acs, 2), message)
 
 
-def verify_overall_review(state, records, commit, *, audit=None, for_runtime=False):
+def verify_overall_review(state, records, commit, *, audit=None, for_runtime=False, require_pass=False):
     require(len(records) == 1, "Building Audit requires one independent Overall Review report")
     review = records[0]
     verify_file(review)
@@ -888,6 +1019,8 @@ def verify_overall_review(state, records, commit, *, audit=None, for_runtime=Fal
         markdown_field(content, "HEAD", commit)
     except SystemExit as exc:
         raise SystemExit(f"Overall Review: {exc}") from None
+    if require_pass:
+        require(verdict == "PASS", "automatic formal Building repair requires Overall Review PASS")
     if audit is not None:
         require(len(audit) == 1, "Building gate requires one formal Building Audit")
         report = Path(audit[0]["path"]).read_text(encoding="utf-8-sig")
@@ -1120,6 +1253,7 @@ class Runtime:
                     self.retired_losses[(loss["step_id"], loss["step_run_hash"], loss["output"])] = (returned, loss)
 
     def verify_completed_batches(self):
+        verify_automatic_return_history(self.state)
         histories = {item["run_id"]: item for item in self.state.get("building_history", [])}
         for run in self.state.get("runtime_history", []):
             if "batch_completed_at" not in run:
@@ -1182,6 +1316,45 @@ class Runtime:
 
     def read_attachment(self, raw):
         return read_json(str(self.attachment_path(raw)))
+
+    def automatic_decision(self, kind, fields):
+        import sdd_auto
+
+        approved = sdd_auto.require_authorization(self.state)
+        parent = self.state["proposal_authorization"]["receipt"]
+        record = {**fields, "decision_source": AUTO_SOURCE,
+                  "proposal_authorization_ref": parent,
+                  "user_message_ref": approved["user_message_ref"]}
+        record["decision_ref"] = "auto:" + digest_value({"kind": kind, "record": record})
+        return record
+
+    def persist_automatic_decision(self, record):
+        import sdd_unit_git as unit_git
+
+        require(self.runtime_root is not None, "automatic Runtime decisions require a structured workspace")
+        filename = "auto-" + record["decision_ref"].removeprefix("auto:") + ".json"
+        path = canonically_inside(self.runtime_root / "evidence" / filename, self.runtime_root / "evidence")
+        unit_git.reject_hardlink(path)
+        content = json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8") + b"\n"
+        if path.exists():
+            require(path.read_bytes() == content, "automatic Runtime decision receipt collision")
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as output:
+                temporary = Path(output.name)
+                try:
+                    output.write(content)
+                    output.flush()
+                    os.fsync(output.fileno())
+                except BaseException:
+                    output.close()
+                    temporary.unlink()
+                    raise
+            try:
+                os.link(temporary, path)
+            finally:
+                temporary.unlink()
+        return fingerprint(path)
 
     def validate_contract_setup(self, contract, artifact):
         import sdd_layout
@@ -1258,12 +1431,23 @@ class Runtime:
                 "runtime-init requires current Building Audit gate and no existing Runtime")
         reports = self.state["evidence"].get("building_audit", [])
         require(len(reports) == 1, "one current Building Audit report must be registered")
+        import sdd_auto
+
+        automatic = sdd_auto.is_auto(self.state) and not args.evidence
+        pinned = self.state.get("building_runtime_contract")
+        if automatic:
+            require(pinned, "automatic Runtime initialization requires an audited contract")
+            if not args.artifact:
+                args.artifact = pinned["path"]
         contract, contract_ref = self.read_attachment(args.artifact)
-        evidence, receipt = self.read_attachment(args.evidence)
+        if not automatic:
+            evidence, receipt = self.read_attachment(args.evidence)
+            require(evidence.get("decision_source") != AUTO_SOURCE,
+                    "automatic Building Audit acceptance is generated by runtime-init without --evidence")
         root, node_order, step_order, executables, code_files, structured, scope = self.validate_contract_setup(
             contract, args.artifact)
-        self.attachment_path(args.evidence)
-        pinned = self.state.get("building_runtime_contract")
+        if not automatic:
+            self.attachment_path(args.evidence)
         require(pinned is None or contract_ref == pinned,
                 "runtime-init requires the Runtime contract file verified at Building Audit")
         if any(step.get("credentials") for step in contract["steps"].values()):
@@ -1271,17 +1455,34 @@ class Runtime:
         verify_building_gate(self.state.get("building_gate"), self.state, root, contract["code_commit"])
         report = registered_building_audit_path(self.state, root, reports[0])
         require(report.suffix.lower() == ".md", "Building Audit report must be Markdown")
-        require(evidence.get("report_sha256") == reports[0]["sha256"], "Building Audit report binding mismatch")
-        audit_id = matches(evidence.get("audit_id"), ID, "Building audit_id")
-        assessment = evidence.get("assessment")
-        require(assessment in PASS, "Building Audit assessment must allow acceptance")
+        if not automatic:
+            require(evidence.get("report_sha256") == reports[0]["sha256"], "Building Audit report binding mismatch")
+            audit_id = matches(evidence.get("audit_id"), ID, "Building audit_id")
+            assessment = evidence.get("assessment")
+            require(assessment in PASS, "Building Audit assessment must allow acceptance")
         self.verify_report_layout(report, "building")
         report_text = report.read_text(encoding="utf-8")
         report_metadata = ("\n".join(markdown_lines_outside_code(report_text.splitlines()))
                            if pinned is not None else report_text)
-        report_limits = passing_building_report_limits(report_metadata, audit_id, assessment)
-        require(evidence.get("audit_user_decision") == "accepted" and evidence.get("accepted_audit_id") == audit_id,
-                "Building Audit requires current audit_id acceptance")
+        if automatic:
+            audit_id = matches(markdown_value(report_metadata, "audit_id"), ID, "Building audit_id")
+            assessment = markdown_value(report_metadata, "assessment")
+            require(assessment in PASS, "Building Audit assessment must allow acceptance")
+            report_limits = passing_building_report_limits(report_metadata, audit_id, assessment)
+            evidence = self.automatic_decision("building-accept", {
+                "audit_id": audit_id, "assessment": assessment, "audit_decision": "accepted",
+                "accepted_audit_id": audit_id, "report_sha256": reports[0]["sha256"],
+                "contract_sha256": contract_ref["sha256"],
+                **{field: contract[field] for field in ("code_commit", "build_plan_sha256", "task_specs")},
+                "spec_approval_ref": self.state["spec_approval"]["user_message_ref"],
+                "limitations": report_limits, "accepted_limitations": report_limits,
+                "accepted_at": now(),
+            })
+            evidence["acceptance_ref"] = evidence["decision_ref"]
+        else:
+            report_limits = passing_building_report_limits(report_metadata, audit_id, assessment)
+            require(evidence.get("audit_user_decision") == "accepted" and evidence.get("accepted_audit_id") == audit_id,
+                    "Building Audit requires current audit_id acceptance")
         for field in ("code_commit", "build_plan_sha256", "task_specs"):
             require(evidence.get(field) == contract[field], f"Building Audit binding mismatch: {field}")
         require(evidence.get("contract_sha256") == contract_ref["sha256"], "approved Runtime contract fingerprint mismatch")
@@ -1296,19 +1497,27 @@ class Runtime:
         limits = validate_limits(evidence)
         require(report_limits == limits, "Markdown limitations differs from bound evidence")
         require(evidence.get("accepted_limitations") == limits, "Building Audit limitations require explicit acceptance")
-        acceptance_ref = text(evidence.get("acceptance_ref"), "Building Audit user acceptance reference")
-        require_fresh_batch_message_ref(self.state, scope.get("batch_id"), acceptance_ref,
-                                        "Building Audit acceptance")
+        acceptance_ref = text(evidence.get("acceptance_ref"), "Building Audit acceptance reference")
         spec_ref = text(evidence.get("spec_approval_ref"), "approved Build Plan and Task MD user message reference")
-        if pinned is not None:
-            require(acceptance_ref != spec_ref, "Building Audit acceptance must use a separate message from Spec approval")
-        presented_at = timestamp(evidence.get("report_presented_at"))
-        require(timestamp(evidence.get("accepted_at")) > presented_at,
-                "Building Audit acceptance must follow report presentation")
         registered_at = self.state.get("building_audit_registered_at")
-        if registered_at is not None:
-            require(presented_at >= timestamp(registered_at),
-                    "Building Audit must be presented after the audit was registered")
+        if automatic:
+            require(registered_at is not None, "automatic acceptance requires a registered current Building Audit")
+            presented_at = timestamp(registered_at)
+            require(timestamp(evidence["accepted_at"]) >= presented_at,
+                    "automatic Building Audit acceptance must follow registration")
+        else:
+            require_fresh_batch_message_ref(self.state, execution_scope_id(scope), acceptance_ref,
+                                            "Building Audit acceptance")
+            require(acceptance_ref not in archived_building_message_refs(self.state),
+                    "Building Audit acceptance message was already used for an archived Building cycle")
+            if pinned is not None:
+                require(acceptance_ref != spec_ref, "Building Audit acceptance must use a separate message from Spec approval")
+            presented_at = timestamp(evidence.get("report_presented_at"))
+            require(timestamp(evidence.get("accepted_at")) > presented_at,
+                    "Building Audit acceptance must follow report presentation")
+            if registered_at is not None:
+                require(presented_at >= timestamp(registered_at),
+                        "Building Audit must be presented after the audit was registered")
         spec_approval = self.state.get("spec_approval")
         if spec_approval:
             require(evidence["spec_approval_ref"] == spec_approval["user_message_ref"] and
@@ -1327,18 +1536,21 @@ class Runtime:
             prior = prior_runs[-1]
             if "batch_completed_at" in prior:
                 require(presented_at > timestamp(prior["batch_completed_at"])
-                        and all(evidence["acceptance_ref"] != audit["acceptance"]["user_message_ref"]
+                        and all(evidence["acceptance_ref"] != audit["acceptance"].get("decision_ref", audit["acceptance"]["user_message_ref"])
                                 for audit in prior["audits"].values()),
                         "new Building Audit and acceptance must follow completion of the preceding batch")
             else:
                 decision = prior["return_decisions"][-1]["decision"]
-                require(presented_at > timestamp(decision["decided_at"]) and evidence["acceptance_ref"] != decision["user_message_ref"],
+                require(presented_at > timestamp(decision["decided_at"]) and evidence["acceptance_ref"] != decision.get("decision_ref", decision["user_message_ref"]),
                         "new Building Audit and acceptance must follow the Runtime return decision")
             if prior["return_stage"] == "Building":
                 require(contract["code_commit"] != prior["contract"]["code_commit"],
                         "return to Building requires a newly audited HEAD")
+        if automatic:
+            receipt = self.persist_automatic_decision(evidence)
         self.state["runtime"] = {
             "schema_version": 2 if structured else 1, "contract": contract, "contract_ref": contract_ref,
+            **({"execution_mode": "auto"} if sdd_auto.is_auto(self.state) else {}),
             "building_audit": {"receipt": receipt, "binding": evidence, "report": reports[0]},
             "node_order": node_order, "step_order": step_order, "authorizations": [],
             "steps": {name: [] for name in step_order},
@@ -1355,26 +1567,48 @@ class Runtime:
                 "contract_sha256": contract_ref["sha256"], "building_audit_id": audit_id}
 
     def authorize(self, args):
-        approval, receipt = self.read_attachment(args.evidence)
+        import sdd_auto
+
         binding = self.data["building_audit"]["binding"]
+        automatic = sdd_auto.is_auto(self.state) and not args.evidence
+        if automatic:
+            require(not args.value and not args.artifact,
+                    "automatic runtime-authorize takes no scope or artifact")
+            steps = [step for step in self.data["step_order"]
+                     if self.steps[step]["node"] not in self.data["audits"]
+                     and not permission_is_current(step_permission(self.data, step), self.data["reopen"].get(step))]
+            if not steps:
+                return {"authorized_steps": sorted({step for entry in self.data["authorizations"]
+                                                    for step in entry["approval"]["steps"]})}
+            approval = self.automatic_decision("runtime-authorize", {
+                "audit_id": binding["audit_id"], "contract_sha256": self.data["contract_ref"]["sha256"],
+                "steps": steps, "authorized_at": now(),
+            })
+        else:
+            approval, receipt = self.read_attachment(args.evidence)
+            require(approval.get("decision_source") != AUTO_SOURCE,
+                    "automatic Runtime authorization is generated by runtime-authorize without --evidence")
         require(approval.get("audit_id") == binding["audit_id"]
                 and approval.get("contract_sha256") == self.data["contract_ref"]["sha256"],
                 "authorization does not bind the current Building Audit and contract")
         require(timestamp(approval.get("authorized_at")) >= timestamp(binding["accepted_at"]),
                 "Runtime authorization must occur at or after Building Audit acceptance")
-        message_ref = text(approval.get("user_message_ref"), "Runtime authorization user message reference")
-        require_fresh_batch_message_ref(self.state, self.data.get("batch_id"), message_ref,
-                                        "Runtime authorization", include_building_acceptance=False)
-        if self.state.get("building_runtime_contract") is not None:
-            require(message_ref != binding["spec_approval_ref"],
-                    "Runtime authorization must use a separate message from Spec approval")
-        require(all(message_ref != entry["approval"]["user_message_ref"]
-                    for run in self.state.get("runtime_history", []) for entry in run["authorizations"]),
-                "new Runtime cycle requires fresh scoped authorization")
-        require(all(entry["approval"]["user_message_ref"] != message_ref for entry in self.data["authorizations"]),
-                "Runtime authorization user message already recorded")
+        if not automatic:
+            message_ref = text(approval.get("user_message_ref"), "Runtime authorization user message reference")
+            require_fresh_batch_message_ref(self.state, execution_scope_id(self.data), message_ref,
+                                            "Runtime authorization", include_building_acceptance=False)
+            if self.state.get("building_runtime_contract") is not None:
+                require(message_ref != binding["spec_approval_ref"],
+                        "Runtime authorization must use a separate message from Spec approval")
+            require(all(message_ref != entry["approval"]["user_message_ref"]
+                        for run in self.state.get("runtime_history", []) for entry in run["authorizations"]),
+                    "new Runtime cycle requires fresh scoped authorization")
+            require(all(entry["approval"]["user_message_ref"] != message_ref for entry in self.data["authorizations"]),
+                    "Runtime authorization user message already recorded")
         scope = names(approval.get("steps"), "authorized steps", nonempty=True)
         require(set(scope) <= self.steps.keys(), "unknown step in Runtime authorization")
+        if automatic:
+            receipt = self.persist_automatic_decision(approval)
         self.data["authorizations"].append({"approval": approval, "receipt": receipt, "recorded_at": now()})
         self.save("runtime-authorize")
         return {"authorized_steps": sorted({step for entry in self.data["authorizations"]
@@ -1805,6 +2039,8 @@ class Runtime:
                 "early finish must bind the current Runtime contract")
         text(decision.get("reason"), "early finish reason")
         decided_at = timestamp(decision.get("decided_at"))
+        require(decision.get("decision_source") != AUTO_SOURCE,
+                "early finish requires an explicit user decision")
         user_ref = text(decision.get("user_message_ref"), "early finish user message reference")
         used = runtime_message_refs(self.data)
         for prior in self.state.get("runtime_history", []):
@@ -1905,6 +2141,10 @@ class Runtime:
         require(name not in self.data["audits"], "Runtime Audit already registered; current user gate is pending or accepted")
         summary = self.node_report(name, scope)
         audit, receipt = self.read_attachment(args.evidence)
+        require(not {"acceptance", "publication"}.intersection(audit),
+                "Runtime Audit registration cannot supply acceptance or publication records")
+        require(audit.get("decision_source") != AUTO_SOURCE,
+                "automatic Runtime acceptance must be generated by the Harness after audit registration")
         require(audit.get("scope_hash") == scope["scope_hash"], "Runtime Audit scope hash mismatch")
         auditor = text(audit.get("auditor"), "independent auditor").strip().casefold()
         relevant = scope["steps"]
@@ -1977,34 +2217,53 @@ class Runtime:
         name = args.value
         audit = self.data["audits"].get(name)
         require(audit and not audit.get("acceptance"), "current Runtime Audit is missing or already accepted")
-        acceptance, receipt = self.read_attachment(args.evidence)
+        import sdd_auto
+
         scope = self.scope(name)
         self.node_report(name, scope)
         require(audit["assessment"] in PASS, "current Runtime Audit assessment requires a return decision")
+        automatic = sdd_auto.is_auto(self.state) and not args.evidence
+        if automatic:
+            acceptance = self.automatic_decision("runtime-accept", {
+                "audit_id": audit["audit_id"], "scope_hash": scope["scope_hash"],
+                "accepted_limitations": audit["limitations"], "accepted_at": now(),
+                "audit_decision": "accepted",
+            })
+        else:
+            acceptance, receipt = self.read_attachment(args.evidence)
+            require(acceptance.get("decision_source") != AUTO_SOURCE,
+                    "automatic Runtime Audit acceptance is generated by runtime-accept without --evidence")
         require(acceptance.get("audit_id") == audit["audit_id"] and acceptance.get("scope_hash") == audit["scope_hash"]
                 and scope["scope_hash"] == audit["scope_hash"], "Runtime Audit acceptance scope mismatch")
         require(acceptance.get("accepted_limitations") == audit["limitations"], "audit limitations require explicit acceptance")
-        user_message = text(acceptance.get("user_message_ref"), "user acceptance message reference")
-        require_fresh_batch_message_ref(self.state, self.data.get("batch_id"), user_message,
-                                        "Runtime Audit acceptance")
-        require(user_message != self.data.get("early_finish", {}).get("decision", {}).get("user_message_ref"),
-                "Runtime Audit acceptance must be separate from the early finish decision")
-        require(all(user_message != item.get("acceptance", {}).get("user_message_ref")
-                    for item in [*self.data["audits"].values(), *self.data["archived_audits"]]),
-                "each Runtime Audit requires its own user decision")
-        require(all(user_message != run.data["audits"][node]["acceptance"]["user_message_ref"]
-                    for node, run in self.previous_nodes.items()),
-                "each Runtime Audit requires its own user decision")
+        if not automatic:
+            user_message = text(acceptance.get("user_message_ref"), "user acceptance message reference")
+            require_fresh_batch_message_ref(self.state, execution_scope_id(self.data), user_message,
+                                            "Runtime Audit acceptance")
+            require(user_message != self.data.get("early_finish", {}).get("decision", {}).get("user_message_ref"),
+                    "Runtime Audit acceptance must be separate from the early finish decision")
+            require(all(user_message != item.get("acceptance", {}).get("user_message_ref")
+                        for item in [*self.data["audits"].values(), *self.data["archived_audits"]]),
+                    "each Runtime Audit requires its own user decision")
+            require(all(user_message != run.data["audits"][node]["acceptance"]["user_message_ref"]
+                        for node, run in self.previous_nodes.items()),
+                    "each Runtime Audit requires its own user decision")
         require(timestamp(acceptance.get("accepted_at")) > timestamp(audit["registered_at"]),
                 "Runtime Audit acceptance must be after formal report registration")
         verify_audit(audit)
+        if automatic:
+            receipt = self.persist_automatic_decision(acceptance)
         record = {**acceptance, "receipt": receipt}
         if self.runtime_root is not None:
             self.publish(audit, scope, record)
         else:
             audit["acceptance"] = record
             self.save("runtime-accept")
-        return {"audit_id": audit["audit_id"], "scope_hash": audit["scope_hash"], "audit_user_decision": "accepted"}
+        result = {"audit_id": audit["audit_id"], "scope_hash": audit["scope_hash"]}
+        if automatic:
+            return {**result, "audit_decision": "accepted", "decision_source": AUTO_SOURCE,
+                    "decision_ref": acceptance["decision_ref"]}
+        return {**result, "audit_user_decision": "accepted"}
 
     def published_path(self, logical, version):
         output = output_name(logical)
@@ -2126,10 +2385,7 @@ class Runtime:
             raise
 
     def invalidation_closure(self, selected):
-        affected = set(selected)
-        for step in self.data["step_order"]:
-            if affected.intersection(self.steps[step]["needs"]):
-                affected.add(step)
+        affected = affected_runtime_steps(self.data, selected)
         invalidated_nodes = {self.steps[step]["node"] for step in affected}
         for node in self.data["node_order"]:
             if invalidated_nodes.intersection(self.nodes[node]["needs"]):
@@ -2149,21 +2405,25 @@ class Runtime:
         if recover_loss:
             require(all(audit.get("acceptance") or scope in invalidated for scope, audit in audits.items()),
                     "formal Runtime Audit gate is outside the artifact loss scope")
-        if report or recover_loss:
+        automatic = decision.get("decision_source") == AUTO_SOURCE
+        if report or recover_loss or automatic:
             require(all(len(self.data["steps"][step]) <= 5 for step in affected),
                     "five repair rounds exhausted; user decision required")
         if report is None:
             require(decision.get("rerun_authorized") is True, "formal Runtime return requires explicit scoped rerun authorization")
+        if automatic:
+            receipt = self.persist_automatic_decision(decision)
         recorded_at = now()
         for step in affected:
             self.data["reopen"][step] = {
                 "decision": decision, "receipt": receipt, "report": report, "recorded_at": recorded_at,
-                "is_user_authorized": report is None and step in immediate,
+                "is_user_authorized": report is None and step in immediate and not automatic,
+                **({"is_automatically_authorized": True} if report is None and step in immediate and automatic else {}),
                 "requires_fresh_authorization": report is None and step not in immediate,
             }
         for scope in sorted(invalidated & audits.keys()):
             self.data["archived_audits"].append(audits.pop(scope))
-        return {"affected_steps": sorted(affected), "invalidated_scopes": sorted(invalidated)}
+        return {"affected_steps": sorted(affected), "invalidated_scopes": sorted(invalidated)}, receipt
 
     def audit_repair(self, args):
         name = args.value
@@ -2173,6 +2433,8 @@ class Runtime:
         if name != "final_chain":
             self.node_report(name, scope)
         decision, receipt = self.read_attachment(args.evidence)
+        require(decision.get("decision_source") != AUTO_SOURCE,
+                "draft repair uses independent review evidence")
         require(decision.get("scope_hash") == scope["scope_hash"] and decision.get("route") == "Runtime",
                 "draft repair must bind the current scope and remain in Runtime")
         reviewer = text(decision.get("auditor"), "independent draft auditor").strip().casefold()
@@ -2189,7 +2451,7 @@ class Runtime:
         report_record = fingerprint(report)
         execution_records = [attempt["facts"]["report"] for attempts in relevant.values() for attempt in attempts]
         distinct_file(report_record, execution_records, "draft Runtime Audit")
-        result = self.reopen_steps(name, decision, receipt, report=report_record)
+        result, receipt = self.reopen_steps(name, decision, receipt, report=report_record)
         self.data["audit_repairs"][name] = {"decision": decision, "receipt": receipt, "report": report_record, **result}
         self.save("runtime-audit-repair")
         return result
@@ -2224,7 +2486,8 @@ class Runtime:
                 decided_at = timestamp(decision["decided_at"])
                 require(decided_at > timestamp(gate_at),
                         "artifact loss decision must follow the downstream Runtime Audit gate")
-                require(not acceptance or decision["user_message_ref"] != acceptance["user_message_ref"],
+                require(not acceptance or decision.get("decision_ref", decision["user_message_ref"])
+                        != acceptance.get("decision_ref", acceptance["user_message_ref"]),
                         "artifact loss recovery requires a separate user decision")
             facts = next((effective_facts(item) for item in self.data["steps"][step]
                           if item.get("facts", {}).get("step_run_hash") == attempt_hash), None)
@@ -2287,11 +2550,40 @@ class Runtime:
         require(not self.data.get("early_finish") or route != "Runtime",
                 "early finish locks Runtime execution; return to Building or Proposal to change scope")
         text(decision.get("reason"), "return reason")
-        user_message = text(decision.get("user_message_ref"), "separate user decision message reference")
-        require_fresh_batch_message_ref(self.state, self.data.get("batch_id"), user_message,
-                                        "Runtime return decision")
-        require(all(user_message != item["decision"]["user_message_ref"] for item in self.data["return_decisions"]),
-                "Runtime return user message already recorded")
+        automatic = decision.get("decision_source") == AUTO_SOURCE
+        if automatic:
+            require(not {"user_message_ref", "decided_at", "decision_ref", "proposal_authorization_ref", "direction_ref"}.intersection(decision),
+                    "automatic Runtime return request must not supply machine or human approval fields")
+            require(route in {"Building", "Runtime"} and not self.data.get("return_stage")
+                    and not self.data.get("finish") and not self.data.get("early_finish"),
+                    "automatic Runtime return requires an open technical repair within the approved scope")
+            require(decision.get("decision_type") != "user_spec_change",
+                    "changing scientific specifications requires a new user decision")
+            require(not any(runs and "facts" not in runs[-1] for runs in self.data["steps"].values()),
+                    "cannot return while a Runtime attempt is active")
+            if name in self.steps:
+                attempts = self.data["steps"][name]
+                review = effective_review(attempts[-1]) if attempts else {}
+                require(review.get("verdict") in FAIL and review.get("route") == route and route == "Building",
+                        "automatic step return requires a failed independent Building review route")
+            else:
+                audit = self.data["audits"].get(name)
+                require(audit and ((audit.get("assessment") in FAIL and audit.get("route") == route)
+                                   or ("artifact_loss" in decision and route == "Runtime")),
+                        "automatic Runtime return requires the bound failed audit route or verified artifact loss")
+            require(automatic_return_available(self.state, self.data),
+                    "five automatic Runtime return cycles exhausted or no active authorization; user decision required")
+            decision = self.automatic_decision("runtime-return", {
+                **decision, "direction_ref": receipt, "decided_at": now(),
+                **({"rerun_authorized": True} if route == "Runtime" else {}),
+            })
+            user_message = decision["decision_ref"]
+        else:
+            user_message = text(decision.get("user_message_ref"), "separate user decision message reference")
+            require_fresh_batch_message_ref(self.state, execution_scope_id(self.data), user_message,
+                                            "Runtime return decision")
+            require(all(user_message != item["decision"]["user_message_ref"] for item in self.data["return_decisions"]),
+                    "Runtime return user message already recorded")
         decided_at = timestamp(decision.get("decided_at"))
         recover_loss = "artifact_loss" in decision
         resolving_hold = self.data.get("return_stage") == "Decision"
@@ -2377,7 +2669,12 @@ class Runtime:
                 require(current_scope["scope_hash"] == audit["scope_hash"], "return decision audit scope mismatch")
             require(self.requested_losses == self.observed_losses.keys(),
                     "artifact loss output was outside the reverified Runtime Audit scope")
-        result = self.reopen_steps(name, decision, receipt) if route == "Runtime" else {}
+        if route == "Runtime":
+            result, receipt = self.reopen_steps(name, decision, receipt)
+        else:
+            if automatic:
+                receipt = self.persist_automatic_decision(decision)
+            result = {}
         if recover_loss:
             result["artifact_losses"] = [self.observed_losses[key] for key in sorted(self.observed_losses)]
         self.data["return_decisions"].append({"scope": name, "decision": decision, "receipt": receipt, **result})
@@ -2417,6 +2714,12 @@ class Runtime:
         legacy_audit = self.data["audits"].get("final_chain", {})
         if legacy_audit.get("acceptance"):
             result["limitations"]["final_chain"] = legacy_audit["limitations"]
+        runs = [*self.state.get("runtime_history", []), self.data]
+        if any(run.get("execution_mode") == "auto" for run in runs):
+            result["building_limitations"] = {
+                run["building_audit"]["binding"]["audit_id"]: run["building_audit"]["binding"]["limitations"]
+                for run in runs
+            }
         self.data["finish"] = fingerprint(report)
         self.data["finish_results"] = result
         self.save("runtime-finish")
@@ -2427,8 +2730,12 @@ class Runtime:
 
 
 def dispatch(args, state, save, verify_report_layout, *, state_path=None):
+    import sdd_auto
+
     runtime = Runtime(state, save, verify_report_layout, state_path=state_path)
     try:
+        if args.action != "runtime-status" and sdd_auto.is_auto(state):
+            sdd_auto.require_authorization(state)
         if args.action != "runtime-status":
             runtime.verify_completed_batches()
         if runtime.data and runtime.data.get("early_finish"):

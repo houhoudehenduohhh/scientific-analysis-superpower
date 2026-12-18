@@ -13,7 +13,7 @@ building_audit_pending → building_audit_gate
 building_audit_gate → runtime_authorized
 ```
 
-状态转移失败时，协调者必须停在当前状态。`CHANGES_REQUIRED` 在第五轮前只能进入 `fix_round_pending`。没有修复报告、测试证据和 Re-review，不能进入 `task_complete`。Final Review 必须登记当前 HEAD 的整体审查证据。整体审查为 `CHANGES_REQUIRED` 时，正式 Building Audit 只能登记为 `CHANGES_REQUIRED` 或 `BLOCKED` 并提交用户裁决。Runtime 需要整体审查和正式 Building Audit 均通过。
+状态转移失败时，协调者必须停在当前状态。`CHANGES_REQUIRED` 在第五轮前只能进入 `fix_round_pending`。没有修复报告、测试证据和 Re-review，不能进入 `task_complete`。Final Review 必须登记当前 HEAD 的整体审查证据。整体审查为 `CHANGES_REQUIRED` 时，正式 Building Audit 只能登记为 `CHANGES_REQUIRED` 或 `BLOCKED`，提交用户裁决。整体审查已通过，正式 Building Audit 新发现的实现缺陷才适用下述 auto 正式审计技术返工。Runtime 需要整体审查和正式 Building Audit 均通过。
 
 任务状态转移还检查证据角色：Implementer 完成报告必须包含 `Status: DONE` 或 `DONE_WITH_CONCERNS`、提交信息和 TDD 证据；Task Review 和 Re-review 必须包含精确的 `Verdict: PASS` 或 `Verdict: CHANGES_REQUIRED`。已绑定的报告不可修改，修复轮次必须创建新的不可变 Fix Report 和 Re-review 报告。
 
@@ -35,11 +35,13 @@ python <Harness路径> proposal-review <PLAN> [<当前批次 ID>] --evidence <re
 
 规格生成或实质修订后，调用第一条命令完成结构校验并取得下一步动作。分批计划传当前 `Bxx`，无分批计划省略该参数。Harness 返回 `dispatch_proposal_reviewer` 时，协调 Agent 本轮就按返回的提示词与推理强度派发独立 Reviewer 并等待结果。结果 JSON 含 `review_key`、实际 Reviewer 标识 `reviewer`、`verdict`、`blockers` 和 `questions`，用第二条命令登记。两组列表均为空时裁决为 `PASS`，否则为 `CHANGES_REQUIRED`。
 
-`revise_proposal` 表示继续修订或向用户澄清。只有 `present_spec_gate` 才向用户申请批准。回执保存在功能单元的 `.tmp/sdd/proposal-reviews/<计划名>/`，绑定 Build Plan、当前范围和所含 Task MD。已审规格填写批准状态、批准人和批准时间后仍可沿用原回执。规格实质变更后须重新审查。首次 `prepare-git`、`init` 和 `proposal-rebind` 均核验当前版本的审查通过回执和独立用户批准。
+`revise_proposal` 表示继续修订或向用户澄清。只有 `present_spec_gate` 才向用户申请批准。回执保存在功能单元的 `.tmp/sdd/proposal-reviews/<计划名>/`，绑定 Build Plan、当前范围和所含 Task MD。已审规格填写批准状态、批准人、批准时间和执行模式后仍可沿用规格审查回执。规格实质变更后须重新审查。首次 `prepare-git`、`init` 和后续 `proposal-rebind` 均核验当前版本的审查通过回执和用户批准来源。auto 的正常批次交接核对原全范围批准；科学规格修改须取得新用户批准。
 
 ## 功能单元 Git 初始化
 
-Proposal 校验本轮 Build Plan 并呈现其中的 `功能单元 Git 根目录`。获批后，协调者在获批功能单元下按本轮计划保存批准记录，例如 `.tmp/sdd/build_plan_p02/spec-approval-01.json`。后续节点或修订使用新的回执文件。记录包含 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区）和 `user_message_ref`。分批计划还需写入当前获批范围的 `batch_id`。
+Proposal 校验本轮 Build Plan 并呈现其中的 `功能单元 Git 根目录`。获批后，协调者在获批功能单元下按本轮计划保存批准记录，例如 `.tmp/sdd/build_plan_p02/spec-approval-01.json`。批准 JSON 包含 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区）、`user_message_ref`（真实用户批准消息）和 `execution_mode`（与 Build Plan 批准部分一致）。
+- manual 绑定当前范围 Task MD，分批计划写入 `batch_id`。后续批次或修订使用新的批准回执。
+- auto 绑定完整计划和所有 Task MD 的最终 SHA-256；需逐一登记全部建设批次独立规格审查通过，也可按当前无分批计划的全范围审查登记。指定 `batch_id` 时须对应当前可进入的范围。Harness 保存原始批准证据为 `proposal_authorization`，每个建设范围使用获批的对应任务范围。旧计划和回执未声明模式时按 manual 处理。
 
 Building 默认在获批功能单元上运行以下命令，其中 `WORKTREE` 就是获批目录：
 
@@ -59,9 +61,9 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 
 新版「阶段性验收节点」表以 `B01`、`B02` 等编号标出建设批次。前置建设要求填写「无」或「N01、N02 已验收」，可接句号和定稿所需的说明。Runtime 前置节点依然决定运行顺序。每个直接负责 Runtime 步骤的 Build Task 归属一个批次，通用工程任务通过现有任务依赖纳入最早需要它的批次。
 
-分批计划的每次 Spec 批准 JSON 均包含 `batch_id`，其 `task_specs` 绑定本批获批任务。Building Audit 及 Runtime 合同只覆盖当前批次。后续批次的 Task Spec 可以先保持草案。
+manual 分批计划的 Spec 批准 JSON 包含 `batch_id`，其 `task_specs` 绑定本批获批任务。auto 初始批准覆盖完整计划和全部定稿 Task MD，Harness 按当前批次派生对应范围。Building Audit 及 Runtime 合同只覆盖当前批次。manual 的后续批次 Task Spec 可先保持草案。
 
-本批节点全部获接受且还有后续批次时，调用 `runtime-next-batch` 归档本批规格和已验收的 Runtime，再通过 `proposal-rebind` 登记下一批的新批准。新批次使用独立的 Building 证据路径、审计编号、运行合同和 `run_id`。上游交接以原审计和已发布产物的指纹为准。旧批次证据缺失或不符时，恢复原路径上的同版本证据再继续。若确需重做已完成的批次，从受影响批次另建获批周期。当前批次交接只支持向后推进。旧版节点表沿用单次 Building Audit 流程。
+本批节点全部获接受且还有后续批次时，调用 `runtime-next-batch` 归档本批规格和已验收的 Runtime，auto 通过 `proposal-rebind --build-plan <PLAN>`（省略 `--evidence`）换绑原获批规格的下一批；manual 取得下一批的新批准，通过 `proposal-rebind --build-plan <PLAN> --evidence <批准记录.json>` 登记。切换模式需按新模式取得新用户批准回执。新批次使用独立的 Building 证据路径、审计编号、运行合同和 `run_id`。上游交接以原审计和已发布产物的指纹为准。旧批次证据缺失或不符时，恢复原路径上的同版本证据再继续。若确需重做已完成的批次，从受影响批次另建获批周期。当前批次交接只支持向后推进。旧版节点表沿用单次 Building Audit 流程。
 
 ## 正式审计与工作区
 
@@ -81,7 +83,7 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 
 本地启动或传输失败后，若同次远端作业已经结束，先核实作业身份与全部合同产物。将原始远端凭据和回收产物保存在该运行工作区的 `recovery/<step_id>-rNN/`，保留原失败尝试目录。于 `evidence/` 写完成登记 JSON，字段为 `run_id`、`step_id`、原 `step_run_hash`、`code_commit`、`remote_job_id`、带时区的 `completed_at`、远端 `exit_code`、`remote_receipt` 及 `outputs`。前者用 `{path, sha256}`，后者将合同逻辑输出路径映射到同样的文件绑定。
 
-独立 Reviewer 对回收结果重查全部 AC。沿用步骤审查字段，另填 `prior_review_sha256`（原步骤审查 JSON 指纹）及 `completion`（完成登记 JSON 路径），并在 Markdown 增加 `completion_sha256`。执行 `runtime-review-recovered` 后，用户明确同意上游返工时用 `runtime-return` 登记裁决，继续引用原 `step_run_hash`，并写 `recovery_review_sha256`（补充复审 JSON 指纹）。Harness 保留两份审查和原失败事实，核对回收文件后按补充复审的路线退回。远端退出码为 0 且全部 AC 通过时，可登记 `verdict: PASS` 和 `route: null`。Reviewer 应用原请求核对同一远端作业、完成标记与产物，并在 Markdown 中写明 `remote_job_id`。Harness 将补充复审和回收产物绑定到原尝试，用于后续步骤、节点审计和验收发布。
+独立 Reviewer 对回收结果重查全部 AC。沿用步骤审查字段，另填 `prior_review_sha256`（原步骤审查 JSON 指纹）及 `completion`（完成登记 JSON 路径），并在 Markdown 增加 `completion_sha256`。执行 `runtime-review-recovered` 后，按获批执行模式取得技术返工裁决，用 `runtime-return` 登记，继续引用原 `step_run_hash`，并写 `recovery_review_sha256`（补充复审 JSON 指纹）。Harness 保留两份审查和原失败事实，核对回收文件后按补充复审的路线退回。远端退出码为 0 且全部 AC 通过时，可登记 `verdict: PASS` 和 `route: null`。Reviewer 应用原请求核对同一远端作业、完成标记与产物，并在 Markdown 中写明 `remote_job_id`。Harness 将补充复审和回收产物绑定到原尝试，用于后续步骤、节点审计和验收发布。
 
 
 旧版全链条报告与裁决留在原记录中。旧末审等待状态按实际节点验收状态判定下一步。`runtime-scope final_chain` 可作只读证据核对。
@@ -95,8 +97,8 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 | 命令 | 输入及职责 |
 |---|---|
 | `revise-building-audit --evidence <新报告.md> --artifact <Runtime合同.json>` | Runtime 未初始化时，用新审计版本登记已核实的合同。 |
-| `runtime-init --artifact <合同.json> --evidence <Building接受记录.json>` | 从当前 Building Audit Gate 绑定审计、已批准版本、步骤图和运行合同。 |
-| `runtime-authorize --evidence <运行授权.json>` | 记录用户在审计后明确授权的步骤。这条记录与审计接受分别绑定。 |
+| `runtime-init --artifact <合同.json> --evidence <Building接受记录.json>` | manual 从当前 Building Audit Gate 绑定审计、已批准版本、步骤图和运行合同。auto 可调用 `runtime-init`（或提供已绑定合同的 `--artifact`），由 Harness 派生 Building 接受回执。 |
+| `runtime-authorize --evidence <运行授权.json>` | manual 登记用户运行授权。auto 调用 `runtime-authorize` 生成当前合同内未获授权或需新授权的步骤回执。均绑定对应审计与合同。 |
 | `runtime-status` | 查询当前节点、步骤和已有证据。 |
 | `runtime-run <step_id> --actor <执行者> [--evidence <重试记录.json>]` | 核对授权和依赖后运行指定步骤，记录本次尝试。 |
 | `runtime-interrupt <step_id> --evidence <中断确认.json>` | 确认旧尝试的进程已停止后记录失败，交独立步骤审查。 |
@@ -105,14 +107,21 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 | `runtime-report <node_id>` | 生成并绑定当前节点的事实汇总，供独立审查使用。 |
 | `runtime-scope <node_id>` | 生成当前审查范围的证据索引与哈希。 |
 | `runtime-audit-repair <node_id> --evidence <初审返工.json>` | 正式审计登记前，按同一范围内的独立初审证据集中修复一次，重审受影响的步骤和节点。 |
-| `runtime-audit <node_id> --evidence <审计登记.json>` | 绑定正式审计报告并停在用户门禁。 |
-| `runtime-accept <node_id> --evidence <用户接受.json>` | 登记用户对所呈现版本的明确接受。 |
+| `runtime-audit <node_id> --evidence <审计登记.json>` | 绑定正式审计报告并按获批模式处理审计门禁。 |
+| `runtime-accept <node_id> --evidence <用户接受.json>` | manual 登记具体报告版本的用户接受。auto 调用 `runtime-accept <node_id>` 由 Harness 派生接受回执，核对并保留 PASS_WITH_NOTES 的全部限制。 |
 | `runtime-return <step_id或node_id> --evidence <返工裁决.json>` | 绑定当前步骤或正式审计的裁决，按受影响范围返工或交回上游。节点尚有未启动步骤且无正式审计时，可用已通过步骤的 `step_run_hash` 和独立用户裁决退回 Proposal。已审查失败的步骤可登记[用户规格变更裁决](#runtime-用户规格变更裁决)。 |
 | `runtime-next-batch` | 核对本批所有里程碑的 Runtime Audit 已获接受，归档当前周期并进入下一批 Proposal。 |
-| `proposal-rebind --build-plan <修订的 Build Plan 路径> --evidence <新Spec批准.json>` | 在 Runtime 返回 Proposal 或完成建设批次交接后登记用户新批准的计划和任务指纹，开始新 Building 周期。 |
+| `building-return --evidence <返工裁决.json>` | Runtime 尚未开始时，经用户裁决将当前 Building 或 Building Audit 退回 Proposal；auto 亦可按下文正式审计技术返工接口返回 Building。 |
+| `proposal-rebind --build-plan <修订的 Build Plan 路径> --evidence <新Spec批准.json>` | 返回 Proposal 后登记新用户批准。auto 正常批次交接使用原计划路径，省略证据参数，派生下一批建设范围的规格绑定。 |
 | `runtime-finish --artifact <交付说明.md>` | 复核所有节点的接受、证据和结果指纹，登记交付说明。 |
 
-协调者负责从对话取得真实的用户裁决、派发独立 Agent 并记录身份。Harness 校验提交给它的版本、范围、字段和证据，聊天用户与子 Agent 身份由调用方提供。
+协调者负责从对话取得真实的用户批准和必要裁决、派发独立 Agent 并记录身份。Harness 校验提交给它的版本、范围、字段和证据；聊天用户与子 Agent 身份由调用方提供。auto 不需要在中途伪造用户消息；Harness 根据已绑定的原始 Proposal 授权生成裁决，记录 `decision_source: proposal_authorization`、本次机器裁决身份及授权来源。
+
+auto 的技术返工使用 `runtime-return <step_id或node_id> --evidence <返工依据.json>`。JSON 填 `decision_source: proposal_authorization`、与当前独立审查一致的 `route: Building` 或 `route: Runtime`、`reason`，以及当前步骤的 `step_run_hash`（回收复审时另含 `recovery_review_sha256`）或正式节点的 `audit_id` 与 `scope_hash`。Runtime 节点内返工同时提供对应 `steps` 和 `changes`。Harness 生成机器裁决时间和授权绑定。步骤本身的 Runtime 技术重试继续走 `runtime-run --evidence <重试记录.json>`。同一执行范围的跨周期自动返工按五轮上限累计。返 Proposal 或临时取消未执行范围仍需真实用户裁决。
+
+当前 Overall Review 为 PASS、正式 Building Audit 首次判定实现缺陷时，auto 可在本轮正式审计自动返工限额内调用 `building-return --evidence <返工依据.json>`，JSON 写 `decision_source: proposal_authorization`、`route: Building`、当前 `build_plan_sha256`、正式报告 `report_sha256` 和 `reason`。正式报告须声明 `return_stage: Building`。Harness 归档失败报告并恢复当前获批范围的 Building，正式 Building Audit 自动返工每个获批范围限一次，并计入五轮跨阶段累计上限。
+
+若用户决定在 Runtime 启动前返回 Proposal（包括切换执行模式），使用 `building-return --evidence <返工裁决.json>`。裁决写 `route: Proposal`、当前 `build_plan_sha256`、`report_sha256`（已登记正式报告指纹，无报告填 null）、`reason`、`decided_at` 和真实的 `user_message_ref`。返回后须用新用户批准记录重绑规格；历史回执和证据保留。
 
 合同记录 `run_id`、`code_root`、`code_commit`、`build_plan_sha256`、`task_specs`、`inputs`、`nodes` 和 `steps`。节点与步骤的 `needs` 从获批计划转录，步骤还绑定 `node`、`task_id`、`acs`、输入和输出、配置、命令参数数组以及 `resources.timeout_seconds`。当前 CLI 串行执行步骤，同节点内仍按依赖关系选择下一步。
 
@@ -145,19 +154,19 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 
 Building 收尾时核实正式运行位置的输入、环境与调用方式，审计覆盖实际版本化合同。用 `transition --to building_audit_gate --evidence <报告.md> --artifact <合同.json>` 登记通过报告。合同文件位于本轮 Runtime 的 `evidence/`，`gate` 和 `runtime-init` 复核同一合同。
 
-若旧版本在未绑定合同的情况下已经登记，保留原报告。补齐合同后，为同一受审版本生成一份有新路径、新 `audit_id` 和 `parent_audit_id`（原审计编号）的修订报告。调用 `revise-building-audit`，再用独立的新回执路径登记 Building gate，保留旧报告、旧回执以及此前已绑定的合同文件。合同有变化时使用新文件路径。修订登记后向用户呈现新报告，取得新的接受和具体步骤授权。原代码审查记录可继续使用。已有明确合同指纹的旧版审计仍按其原记录核验。
+若旧版本在未绑定合同的情况下已经登记，保留原报告。补齐合同后，为同一受审版本生成一份有新路径、新 `audit_id` 和 `parent_audit_id`（原审计编号）的修订报告。调用 `revise-building-audit`，再用独立的新回执路径登记 Building gate，保留旧报告、旧回执以及此前已绑定的合同文件。合同有变化时使用新文件路径。修订登记后按获批模式取得同一新报告版本的接受与运行授权。原代码审查记录可继续使用。已有明确合同指纹的旧版审计仍按其原记录核验。
 
-Building 交接记录将 `audit_id`、`report_sha256`、`assessment`、代码与规格指纹、`contract_sha256`、`spec_approval_ref`、`report_presented_at`、`accepted_at`、`acceptance_ref` 和已接受限制关联起来。单独登记运行授权的 `audit_id`、`contract_sha256`、`authorized_at`、`user_message_ref`、`steps`。用户在看到当前 Building Audit 的对话验收摘要之后，可在一条消息中分别表达接受和运行授权。
+manual Building 交接记录将 `audit_id`、`report_sha256`、`assessment`、代码与规格指纹、`contract_sha256`、`spec_approval_ref`、`report_presented_at`、`accepted_at`、`acceptance_ref` 和已接受限制关联起来。单独登记运行授权的 `audit_id`、`contract_sha256`、`authorized_at`、`user_message_ref`、`steps`。用户在看到当前 Building Audit 的对话验收摘要之后，可在一条消息中分别表达接受和运行授权。auto 由 Harness 生成对应记录，实际接受来源为 `proposal_authorization`。
 
 步骤审查 JSON 使用 `step_run_hash`、`reviewer`、`verdict`、逐 AC 的 `acs`、`route`、`report`。正式审计登记使用 `scope_hash`、`auditor`、`assessment`、`report`、`report_sha256`、`limitations`、`route`；用户接受使用 `audit_id`、`scope_hash`、`accepted_at`、`user_message_ref`、`accepted_limitations`。成功裁决的 `route` 为 `null`。接受记录独立保留，登记后的审计 Markdown 保持原样。
 
-正式审计等待裁决期间可以只读查询状态和审查范围。唯一能推进状态的命令是针对当前审计且身份匹配的 `runtime-accept` 或 `runtime-return`。另一独立节点即使已就绪也须等当前裁决。
+正式审计尚待裁决时可查询状态和审查范围。通过针对当前审计且身份匹配的 `runtime-accept` 或 `runtime-return` 按模式登记裁决。另一独立节点即使已就绪也须等当前裁决。
 
-Runtime 内返工记录绑定本次 `step_run_hash` 或审计 `scope_hash` 并写明原因和拟修复对象。正式报告后的返工裁决同时包含 `decided_at`、`user_message_ref` 和适用的 `audit_id`。需要重跑受影响节点时，列出返工 `steps` 及受影响运行条件 `changes`。
+Runtime 内返工记录绑定本次 `step_run_hash` 或审计 `scope_hash` 并写明原因和拟修复对象。manual 正式报告后的返工裁决包含 `decided_at`、`user_message_ref` 和适用的 `audit_id`；auto 裁决按前述机器回执接口生成。需要重跑受影响节点时，列出返工 `steps` 及受影响运行条件 `changes`。
 
-上下游产物同时受损时，用最早受影响且已有正式审计的节点作为本次 `runtime-return` 的范围。在同一份 `artifact_loss` 清单中列明该范围及其受影响下游的已审损失，`steps` 列出这些产物的生产步骤。Harness 在归档前核对受影响范围和未变更证据。下游步骤仍须等上游新审计获接受，下游重跑须重新授权。
+上下游产物同时受损时，用最早受影响且已有正式审计的节点作为本次 `runtime-return` 的范围。在同一份 `artifact_loss` 清单中列明该范围及其受影响下游的已审损失，`steps` 列出这些产物的生产步骤。Harness 在归档前核对受影响范围和未变更证据。下游步骤仍须等上游新审计获接受，再按模式登记新的重跑授权。
 
-返回 Building 或 Proposal 后，`state.json` 的 `building_history` 和 `runtime_history` 保留旧周期证据，新周期重新注册任务、累积任务修复轮次并生成 Building Audit。为新周期的账本、报告、合同、裁决、运行授权使用新路径，并采用新的 `audit_id` 和 `run_id`。返回 Building 时沿用现有已批准规格，以新提交经过 Building Audit 并登记用户新的接受与运行授权。
+返回 Building 或 Proposal 后，`state.json` 的 `building_history` 和 `runtime_history` 保留旧周期证据，新周期重新注册任务、累积任务修复轮次并生成 Building Audit。为新周期的账本、报告、合同、裁决、运行授权使用新路径，并采用新的 `audit_id` 和 `run_id`。返回 Building 时沿用现有已批准规格，以新提交经过 Building Audit 并按已获批执行模式登记新的接受与运行授权。
 
 ### Runtime 用户规格变更裁决
 
@@ -167,6 +176,6 @@ Harness 验证当前尝试与审查身份、用户消息和时间顺序。节点
 
 ### 重新绑定 Proposal
 
-返回 Proposal 时，Harness 先将已批准的 Build Plan 和 Task MD 快照写入 `<state.json 所在目录>/history/<旧 run_id>/`。此后可在规范路径修订文档，使用 `status` 查看归档。用户批准修订版后，将文档的 `decision` 和 `approval_status` 更新为 `approved`，计算最终 SHA-256。`proposal-rebind` 接收 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区的时间）和 `user_message_ref`（返工裁决之后的新批准消息）。换绑时以所选工作树当前 Git 提交为新一轮基线，只核对本轮获批任务的主入口标记。已有常规文件应标为「既有」，尚未纳入基线的入口按计划标为「新增」或「迁移」。正式通过的 Building Audit 登记前按同一基线复核。重绑定后逐个注册这些 Task MD 并走完整 Building 流程。新的 `runtime-init` 接受记录用 `spec_approval_ref` 引用本次批准消息，另行登记运行授权。
+返回 Proposal 时，Harness 先将已批准的 Build Plan 和 Task MD 快照写入 `<state.json 所在目录>/history/<旧周期 ID>/`。此后可在规范路径修订文档，使用 `status` 查看归档。用户批准修订版后，将文档的 `decision` 和 `approval_status` 更新为 `approved`，计算最终 SHA-256。`proposal-rebind` 接收 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区的时间）和 `user_message_ref`（新版 Spec 的单独批准。Runtime 返回时须晚于返工裁决）。manual 分批计划须登记当前获批的 `batch_id`；重新选择 auto 时新批准 JSON 覆盖全范围 Task MD。换绑时以所选工作树当前 Git 提交为新一轮基线，只核对本轮获批任务的主入口标记。已有常规文件应标为「既有」，尚未纳入基线的入口按计划标为「新增」或「迁移」。正式通过的 Building Audit 登记前按同一基线复核。重绑定后逐个注册这些 Task MD 并走完整 Building 流程。新的 `runtime-init` 接受记录用 `spec_approval_ref` 引用本次批准消息，按新获批模式另行登记运行授权。
 
 已开始但没有结束记录的尝试须先核对进程。确认已停后，用 `run_id`、`step_id`、`attempt`、`started_at`、`confirmed_not_running: true`、`operator`、`reason` 和 `observed_at` 登记中断。该尝试仍须经过独立步骤审查才可重试。

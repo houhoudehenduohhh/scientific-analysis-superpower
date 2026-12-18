@@ -68,10 +68,19 @@ open issue with its cost if wrong. Record the Build Plan and Task MD hashes,
 current reviewed code commit, full branch and fix diff ranges where
 applicable, and `audit_user_decision: pending`. If science/plan decisions or
 substantive defects remain, report `BLOCKED` or `CHANGES_REQUIRED`; do not
-claim acceptance. The creation of this formal report is the Building Audit
-Gate: present it and STOP for the user's decision on this exact version.
-Never auto-fix after a formal report with pending user decision. Do not
-merge, delete the temporary workspace, or start Runtime in the same turn.
+claim acceptance. The registered formal report is the Building Audit Gate. In manual mode,
+present the result and STOP for the user's decision on this exact version.
+In auto mode, a passing report (PASS or PASS_WITH_NOTES) with its verified
+contract enters the Runtime handoff under the current Proposal authorization.
+Follow the root routing and keep coordinating until Runtime Finish.
+An automatic formal Building Audit repair is available once per authorized scope
+when the current Overall Review passed and the independent formal auditor records
+an implementation defect with return_stage: Building. A remaining Overall Review
+CHANGES_REQUIRED must reach the user without reopening the overall repair loop.
+If the overall fix wave is exhausted, or the issue requires changing the
+approved scientific plan, stop for an explicit user decision. Preserve the
+same repair caps and immutable review evidence.
 Keep the SDD workspace after audit acceptance for Agent review and recovery.
+A formal report does not authorize merging the worktree or deleting its evidence.
 
 For an extension, trace the whole affected chain against the current Build Plan, approved Task MDs and branch diff. Identify changed interfaces, replacement outputs, relevant regression evidence, and which prior approvals or outputs can be reused after identity checks. Record scope and Task MD identities in the formal report.

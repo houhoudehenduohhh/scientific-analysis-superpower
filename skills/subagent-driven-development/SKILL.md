@@ -5,7 +5,7 @@ description: Use when executing implementation plans with independent tasks in t
 
 # Subagent-Driven Development
 
-The root router must keep the workflow in SDD until its Building gate passes.
+The root router must keep the current Building scope in SDD until its Building gate passes, then follow the approved execution mode.
 Run the Building entry in [Building boundaries](../../references/build-stage.md#前置与工作区)
 against the unit root approved in the Build Plan. Register the Building gate before reporting completion.
 
@@ -22,13 +22,17 @@ and reconcile every dispatched subagent with the pending evidence.
 - When a subagent completes, collect and verify its report, register the
   corresponding Harness evidence, and execute the next allowed action.
   On resumption, recover existing reports and dispatch records first.
-- Normal exit requires `building_audit_gate` and the formal audit registered
-  for the current reviewed version. Present the result and limitations for
-  the user's decision.
+- In manual mode, normal exit requires `building_audit_gate` and the formal
+  audit registered for the current reviewed version. Present the result and
+  limitations for the user's decision.
+- In auto mode, the registered passing Building gate is a handoff to Runtime,
+  not an exit from the conversation. Check the bound Proposal authorization,
+  then continue the root routing through Runtime Audit, approved repairs,
+  remaining nodes and Runtime Finish. Normal exit requires `runtime_finished`.
+  Preserve this obligation across all stage handoffs.
 - Earlier exit is reserved for an explicit user pause, a decision requiring
   the user, an unresolved substantive defect at the existing repair cap,
-  or a concrete blocker that cannot be
-  recovered within the approved scope. Identify the incomplete state,
+  or a concrete blocker that cannot be recovered within the approved scope. Identify the incomplete state,
   pending evidence and required decision or blocker before yielding.
 
 A progress update belongs in commentary while Building remains active.
@@ -49,7 +53,7 @@ header, and section order. A failed layout check blocks dispatch. It is a
 format gate only and does not replace the task's scientific or engineering
 review.
 
-Execute plan by dispatching a fresh implementer subagent per task, a task review (spec compliance + code quality) after each, and a broad whole-branch review at the end. For scientific analysis, read [Building boundaries](../../references/build-stage.md) first; the final review produces a Building Audit report and stops for user decision.
+Execute plan by dispatching a fresh implementer subagent per task, a task review (spec compliance + code quality) after each, and a broad whole-branch review at the end. For scientific analysis, read [Building boundaries](../../references/build-stage.md) first; the final review produces a Building Audit report. Apply the manual or auto gate disposition described above.
 
 Every Implementer follows the TDD contract in `implementer-prompt.md` for
 code or behavior changes: RED, GREEN, REFACTOR, focused tests, applicable
@@ -65,7 +69,7 @@ configuration, documentation, or generated-file exception.
 ledger and the tool results carry the record.
 
 **Continuous execution:** Execute approved tasks through the current
-Building Audit without routine check-ins. Follow the controller exit condition
+Building Audit without routine check-ins, then follow the approved execution mode. Follow the controller exit condition
 above, including material scientific or Build Plan changes and substantive
 findings still open at the five-round repair cap.
 
@@ -128,6 +132,7 @@ digraph process {
     "More tasks remain?" [shape=diamond];
     "Final Building Audit: read references/final-review.md" [shape=box];
     "Stop for user decision on the report" [shape=box style=filled fillcolor=lightgreen];
+    "Apply manual or auto Building gate disposition" [shape=box];
 
     "Setup: worktree, ledger check, read plan, pre-flight review" -> "Dispatch implementer subagent (./implementer-prompt.md)";
     "Dispatch implementer subagent (./implementer-prompt.md)" -> "Implementer asks questions?";
@@ -143,7 +148,7 @@ digraph process {
     "Append completion to ledger, mark todo complete" -> "More tasks remain?";
     "More tasks remain?" -> "Dispatch implementer subagent (./implementer-prompt.md)" [label="yes"];
     "More tasks remain?" -> "Final Building Audit: read references/final-review.md" [label="no"];
-    "Final Building Audit: read references/final-review.md" -> "Stop for user decision on the report";
+    "Final Building Audit: read references/final-review.md" -> "Apply manual or auto Building gate disposition";
 }
 ```
 

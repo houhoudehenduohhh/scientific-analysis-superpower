@@ -1,6 +1,6 @@
 # Building Audit 报告
 
-> 正式报告必须严格按本模板填写。Reviewer 不另行使用 Strengths、Critical/Important/Minor、Recommendations、Human Disposition 或重复的状态总览章节。报告生成后停在 Building Audit Gate。
+> 正式报告必须严格按本模板填写。Reviewer 不另行使用 Strengths、Critical/Important/Minor、Recommendations、Human Disposition 或重复的状态总览章节。报告登记后由协调者按已批准执行模式处理 Building Audit Gate。
 
 ## 1. 审查对象
 
@@ -17,7 +17,7 @@
 
 ## 2. Audit 发现的问题、解决办法及完成状态
 
-没有发现时写“无”。每个问题必须给出证据、影响、解决办法、返回阶段和当前状态。解决办法是审计后的技术方向，不等于用户已经批准的修复。
+没有发现时写“无”。每个问题必须给出证据、影响、解决办法、返回阶段和当前状态。解决办法是审计核实的技术方向，协调者根据已批准模式登记返工。
 
 | finding_id | 文件／结果位置 | 问题及证据 | 解决办法与返回阶段 | 状态（未开始／修复中／已复审／不成立） |
 |---|---|---|---|---|
@@ -41,7 +41,7 @@
 
 ## 5. 已核实的下一步修复方向
 
-只记录本次审计已经核实、可交给后续执行的方向。需要修复时返回 Building，涉及科学方案、源数据资格或目标量时返回 Proposal。没有修复方向则写“无”。用户没有裁决的建议不能写成已批准指令。
+只记录本次审计已经核实、可交给后续执行的方向。需要修复时返回 Building，涉及科学方案、源数据资格或目标量时返回 Proposal。没有修复方向则写“无”。技术返工建议须经 Harness 核对批准范围，改变科学方案须由用户另行批准。
 
 | 方向编号 | 依据的 finding／Task／AC | 已核实的修复方向 | 返回阶段 | 验收证据 |
 |---|---|---|---|---|
@@ -63,4 +63,4 @@
 - `accepted_audit_id: null`
 - `execution_authorized_by_user: no`
 
-`PASS` 可提交用户验收，`PASS_WITH_NOTES` 须由用户一并接受所列限制。`CHANGES_REQUIRED` 或 `BLOCKED` 须提交用户裁决后续处置。用户接受后，代码、Spec、Plan 或 Task MD 变化会使当前报告失效，必须重新审查。此报告不替代 Runtime Audit，也不直接授权 Runtime。
+`PASS` 和 `PASS_WITH_NOTES` 在 auto 模式由 Harness 根据 Proposal 授权登记接受，并保留所有限制；manual 须由用户一并接受所列限制。`CHANGES_REQUIRED` 或 `BLOCKED` 时，另写独立一行 `return_stage: Building`（获批方案内的实现缺陷）、`return_stage: Proposal`（需改变方案）或 `return_stage: Decision`（需用户裁决）。auto 在技术返工限额内按已核实的实现缺陷返回 Building；manual 按用户裁决处置。接受后，代码、Spec、Plan 或 Task MD 变化会使当前报告失效，必须重新审查。此报告不替代 Runtime Audit，也不直接授权 Runtime。

@@ -7,24 +7,24 @@
 在**每次正式运行前**核对并记录：
 
 1. 当前 Proposal 的 Build Plan 及拟执行步骤引用的 Task MD 已获批准，源数据身份、资格与目标输出仍适用；
-2. Building Audit 的结论为 `PASS`，或用户已明确接受 `PASS_WITH_NOTES` 的限制；`audit_user_decision=accepted`、`accepted_audit_id=audit_id`，且用户在看到这份报告的对话验收摘要后的后续消息明确授权运行；
+2. 当前 Building Audit 的结论为 `PASS` 或 `PASS_WITH_NOTES`，报告和合同已在 Harness 登记。manual 取得用户对本版审计及限制的明确接受和具体步骤授权，auto 根据本轮 Proposal 授权由 Harness 生成相应接受与运行授权；
 3. 待运行的代码提交与该 Building Audit 审查的 `HEAD` 一致；受审代码、依赖或会改变计算语义的配置若已变更，先返回 Building；
 4. 实际输入与 Build Plan 和 Task MD 的批准身份、版本和资格相符；写入目录、命令及预计资源在获批范围内。
 
-任一条件缺失、矛盾或无法核实，停止并报告缺口。不得从“批准 Spec”“继续”或较早的运行许可推断当前版本已获放行。
+任一条件缺失、矛盾或无法核实，停止并报告缺口。有效授权必须由 Harness 按已批准执行模式及当前版本登记。auto 另核对原 Proposal 授权，manual 另核对后续用户裁决。
 
 正式入口前必须逐项作阻塞式判断，任何一项为假或未知都不能启动命令：
 
 ```text
 assert spec_plan_and_referenced_tasks_approved_for_current_versions
 assert current_spec_plan_and_task_identities_match_building_audit
-assert building_audit_status in {PASS, user_accepted_PASS_WITH_NOTES}
-assert audit_user_decision == accepted
+assert building_audit_status in {PASS, PASS_WITH_NOTES}
+assert current_building_audit_acceptance_registered_under_approved_mode
 assert accepted_audit_id == current_audit_id
-assert run_authorization_arrived_after_current_audit_report
+assert run_authorization_bound_to_current_audit_and_contract
 assert current_code_commit == audited_HEAD
 assert actual_inputs_and_write_paths_match_approved_contract
-assert requested_steps_within_current_user_authorization
+assert requested_steps_within_current_harness_authorization
 assert prerequisite_milestones_accepted_and_inputs_match_their_audited_hashes
 assert no_unreviewed_upstream_output_is_used
 ```
@@ -35,9 +35,9 @@ assert no_unreviewed_upstream_output_is_used
 
 若派发 Runtime 执行子 Agent，在创建工具参数中省略 `model` 以继承当前对话模型，并显式传入 `reasoning_effort: low`。
 
-需要 API 认证的步骤按[合同凭据字段](sdd-harness.md#api-凭据)从实际调用 Harness 的进程环境读取令牌。执行前确认凭据已加载，并保留正式 Audit 裁决与逐步授权。
+需要 API 认证的步骤按[合同凭据字段](sdd-harness.md#api-凭据)从实际调用 Harness 的进程环境读取令牌。执行前确认凭据已加载，并保留正式 Audit 裁决与当前登记的步骤授权。
 
-按批准的 Build Plan **Runtime 步骤图**执行，不把 Build Task 编号当作运行顺序。一个 Build Task 可对应发布、计算、回收等多个步骤；同一验收节点内，已满足前置条件且写入互不冲突的步骤可并行。只运行用户本次授权的节点和步骤；接受上游节点不自动扩大授权。每步完成后按 [自动步骤审查](../templates/runtime-task-reviewer-prompt.md)由未执行该步的 Reviewer 检查，审查通过才解锁其依赖步骤。
+按批准的 Build Plan **Runtime 步骤图**执行，不把 Build Task 编号当作运行顺序。一个 Build Task 可对应发布、计算、回收等多个步骤；同一验收节点内，已满足前置条件且写入互不冲突的步骤可并行。只运行已登记授权的节点和步骤，auto 的范围受原始 Proposal 授权约束。每步完成后按 [自动步骤审查](../templates/runtime-task-reviewer-prompt.md)由未执行该步的 Reviewer 检查，审查通过才解锁其依赖步骤。
 
 旧版已批准 Build Plan 若没有步骤图和验收节点，先在 Proposal 补齐并让用户批准受影响的计划；不得由 Agent 事后自定审计节点或把“运行至 Task N”直接解释成最终完成。
 
@@ -53,14 +53,14 @@ assert no_unreviewed_upstream_output_is_used
 
 - 每次运行尝试先写事实记录，再派独立步骤 Reviewer。Reviewer 对照该步所属 AC、上游身份、输出合同和实际证据给出通过／需修复／证据不足及返工判定卡；不能只凭退出码放行。
 - 同一步最多五轮**修复后复审**，每轮保留原记录、修复、重跑和审查差异。只允许在已批准的环境、传输、缓存、可恢复状态或参数范围内自动重试；失败的步骤及其下游停止，互不依赖的分支可继续。未完成的节点不生成通过的节点审计。
-- 路由须同时核对拟修改对象与实际改动：只改获准运行条件留在 Runtime；源码、依赖或计算语义改变返回 Building，补回归测试及任务复审，新提交重新经过 Building Audit 和用户门禁；源数据资格、目标量或科学算法改变返回 Proposal 并重批 Spec/Plan。根因不明先作限定诊断；五轮仍有实质问题或无法分类时停止受影响链并交用户裁决，不猜测路由。
+- 路由须同时核对拟修改对象与实际改动：只改获准运行条件留在 Runtime；源码、依赖或计算语义改变返回 Building，补回归测试及任务复审，新提交重新经过 Building Audit 并按获批执行模式登记裁决；源数据资格、目标量或科学算法改变返回 Proposal 并重批 Spec/Plan。根因不明先作限定诊断；五轮仍有实质问题或无法分类时停止受影响链并交用户裁决，不猜测路由。
 - 依据批准的依赖图列出受影响输出及下游。新尝试只使被改动影响的审计与产物失效；未受影响的上游可在身份和接口复核后复用。不得把旧运行产物静默接到新代码、输入或配置。
 
-本地启动或传输失败后，若同次远端作业后来完成，使用[晚到回执与补充复审](sdd-harness.md#runtime-命令)绑定回收证据。远端成功且独立复审确认全部验收条件通过后，沿用原尝试继续后续步骤或节点审计。若独立复审确认代码或方案缺陷，依用户裁决退回 Building 或 Proposal。原尝试及审查继续留档，同次作业的回收证据可直接用于返工。
+本地启动或传输失败后，若同次远端作业后来完成，使用[晚到回执与补充复审](sdd-harness.md#runtime-命令)绑定回收证据。远端成功且独立复审确认全部验收条件通过后，沿用原尝试继续后续步骤或节点审计。若独立复审确认代码或方案缺陷，auto 按审查路线自动返工 Building，manual 经用户裁决；改变已批准科学方案须返回 Proposal 取得新批准。原尝试及审查继续留档，同次作业的回收证据可直接用于返工。
 
-需要回到 Building 时，通过 `runtime-return` 记录用户裁决。Harness 归档前一周期的步骤、审计和 Building 任务证据，并清空本轮修复计数及 Building 门禁。用现有获批规格重新注册任务，生成不同版本的证据与审计，经用户的新接受与运行授权后再执行。
+需要回到 Building 时，通过 `runtime-return` 登记返工裁决。auto 在获批范围内用独立审查证明技术返工，按 Harness 自动执行接口登记；manual 取得用户新裁决。Harness 归档前一周期的步骤、审计和 Building 任务证据，新周期重走任务审查和 Building gate。用原获批规格重新注册任务，经新版本审查及按对应执行模式登记的接受和运行授权后再执行。auto 对同一执行范围的跨阶段自动返工累计最多五轮，重开周期不重置该上限。
 
-当前批次节点均获接受且还有后续批次时，按 [建设批次交接](sdd-harness.md#建设批次) 保存原审计和已发布结果，再定稿下一批。完整计划的节点均获接受后进入 Runtime Finish。
+当前节点符合本轮 Specs 已约定的实验决策条件时继续后续运行，条件要求用户决定或必须改变科学方案时返回 Proposal。当前批次节点均获接受且还有后续批次时，按 [建设批次交接](sdd-harness.md#建设批次) 保存原审计和已发布结果。auto 按已批准的前置条件和决定规则执行下一批次、换绑原计划及对应范围，manual 再定稿并单独批准下一批次。完整计划的节点均获接受后进入 Runtime Finish。
 
 同一节点内已有步骤通过独立审查，但仍有步骤未启动时，用户可以明确要求退回 Proposal。此时用通过步骤的 `step_run_hash` 登记裁决。任何 Runtime 尝试仍在运行，或已有正式节点审计待裁决时，先按相应流程处理。
 
@@ -72,12 +72,12 @@ assert no_unreviewed_upstream_output_is_used
 
 已通过独立步骤审查的成果足以交付时，向用户列出拟保留结果、尚未启动的步骤以及拟取消的后续建设批次。取得用户单独、明确的取消裁决后，登记 `runtime-close-scope --evidence <裁决.json>`。裁决须包含当前 `contract_sha256`、保留步骤 ID 到通过审查的 `step_run_hash` 的映射 `passed_steps`、当前合同内全部未启动步骤 `cancelled_steps`、Build Plan 后续建设批次 `cancelled_scopes`（无则为 `[]`）、`reason`、`decided_at` 和 `user_message_ref`。
 
-Harness 验证已启动的步骤均有通过证据。登记后锁定剩余执行和节点推进。独立 Runtime Audit 只审保留范围，在部分完成的节点说明取消步骤及其影响。用户另行验收保留节点后，Runtime Finish 只交付已验收成果，并在「结果局限」列出取消的步骤、整节点和后续范围 ID。正常结案后工作树可用于下一轮 Proposal。若审计要求调整代码或规格，使用现有回退门禁处理。
+Harness 验证已启动的步骤均有通过证据。登记后锁定剩余执行和节点推进。独立 Runtime Audit 只审保留范围，在部分完成的节点说明取消步骤及其影响。按已批准执行模式完成保留节点验收后，Runtime Finish 只交付已验收成果，并在「结果局限」列出取消的步骤、整节点和后续范围 ID。正常结案后工作树可用于下一轮 Proposal。若审计要求调整代码或规格，使用现有回退门禁处理。
 
 ## 阶段产物与停止
 
 采用当前路径约定的 Build Plan，其运行工作区为 `.tmp/sdd/<plan-id>/runtime/<run_id>/`。Harness 根据 [Runtime Report 模板](../templates/runtime-report.md)在其中的 `reports/` 记录每次尝试和节点事实，`reviews/` 保存独立步骤审查及技术初审，`evidence/` 保存合同、授权、审计裁决和发布绑定，`attempts/` 保留每次尝试的文件。早期已绑定运行继续使用原路径。`audits/runtime/` 根目录存放正式 Runtime Audit Markdown。功能单元根目录的 `reports/` 在 Runtime Finish 保存面向读者的交付说明。
 
-当前获准验收节点的步骤完成后停止并进入[节点 Runtime Audit](runtime-audit.md)；未完成时保留事实和返工记录，按上方自动循环或返回阶段处理。正式节点审计一经生成即停在用户门禁，不得自行批准后续节点。所有节点均获接受后才可 Runtime Finish。
+当前获准验收节点的步骤完成后停止并进入[节点 Runtime Audit](runtime-audit.md)；未完成时保留事实和返工记录，按上方自动循环或返回阶段处理。正式节点审计登记后，auto 按授权接受 PASS 和 PASS_WITH_NOTES，保留限制并执行下一合法动作；manual 停在用户门禁。所有节点均获接受后才可 Runtime Finish。
 
 任务按完整 Task ID 和 AC 绑定运行证据。复用产物前核对身份、接口和资格，并沿批准依赖图重验受影响输出。
