@@ -60,7 +60,7 @@ ACTION_TARGETS = {
  "execute_runtime_step":{"runtime_step_pending"}, "dispatch_runtime_step_reviewer":{"runtime_step_review_pending"},
  "retry_runtime_step":{"runtime_step_pending"}, "return_building":{"building_incomplete"}, "return_proposal":{"proposal"},
  "dispatch_milestone_audit":{"milestone_audit_pending"}, "advance_next_batch":{"proposal"},
- "dispatch_runtime_finish":{"runtime_finish_pending"},
+ "dispatch_runtime_finish":{"runtime_finish_pending"}, "reuse_building_review":{"building_audit_pending"},
  "repair_building_audit":{"building_incomplete"}, "register_building_gate":{"building_audit_gate"}, "initialize_runtime":{"runtime_authorization_pending"}, "accept_runtime_audit":{"runtime_step_pending","runtime_finish_pending","batch_complete_pending"},
  "rebind_authorized_node":{"building_incomplete"}, "return_runtime":{"runtime_step_pending","runtime_authorization_pending"}}
 
@@ -125,6 +125,10 @@ def controller_actions(state, status):
 
     data = state.get("runtime")
     actions = runtime_actions(data, status) if data else NEXT[status]
+    if status == "building_incomplete" and not state.get("tasks") and not state.get("evidence"):
+        prior = state.get("runtime_history", [])
+        if prior and prior[-1].get("return_stage") == "Building":
+            actions = [*actions, "reuse_building_review"]
     if not sdd_auto.is_auto(state):
         return actions
     if status == "building_audit_gate":
@@ -376,8 +380,8 @@ def validate_evidence(state):
         # Older states did not advertise the extra return actions.
         building_return = status in BUILDING_RETURN_STATES - {"user_decision_pending"} and actions == NEXT[status][:-1]
         runtime_return = state.get("runtime") and actions == runtime_actions(state["runtime"], status)
-        auto_actions = sdd_auto.is_auto(state) and actions == controller_actions(state, status)
-        if not (building_return or runtime_return or auto_actions):
+        projected_actions = actions == controller_actions(state, status)
+        if not (building_return or runtime_return or projected_actions):
             raise SystemExit("next_allowed_actions mismatch")
     acceptance = state.get("user_acceptance")
     if acceptance and acceptance.get("accepted"):
@@ -445,7 +449,7 @@ def main():
 
     # Accept the documented command-first form as well as the historical
     # STATE COMMAND form used by existing SDD workspaces.
-    commands={"init", "status", "transition", "allowed", "verify", "verify-report", "verify-task-spec", "verify-build-plan", "register-task", "gate", "revise-building-audit", "building-return", "proposal-rebind",
+    commands={"init", "status", "transition", "allowed", "verify", "verify-report", "verify-task-spec", "verify-build-plan", "register-task", "gate", "revise-building-audit", "building-return", "reuse-building-review", "proposal-rebind",
               "prepare-git", "resolve-workspace", "python-environment-fingerprint", "proposal-review"} | runtime_harness.COMMANDS
     if len(sys.argv) > 2 and sys.argv[1] in commands:
         sys.argv[1], sys.argv[2] = sys.argv[2], sys.argv[1]
@@ -1112,6 +1116,32 @@ def rebind_proposal(args, state, state_path):
         state.pop("proposal_authorization", None)
 
 
+def reuse_building_review(args, state, path, worktree):
+    import runtime_harness as runtime
+
+    runtime.require(worktree is not None and state["status"] == "building_incomplete" and not state.get("runtime")
+                    and not state["tasks"] and not state["evidence"],
+                    "reuse-building-review requires an empty Building cycle after Runtime return")
+    runtime.require(args.artifact and not args.evidence and not args.value and not args.build_plan,
+                    "reuse-building-review requires only --artifact <new Runtime contract>")
+    inspector = runtime.Runtime(state, None, verify_report_layout, state_path=path)
+    contract, _ = inspector.read_attachment(args.artifact)
+    history = runtime.configuration_only_repair(state, contract, worktree)
+    runtime.require(history, "reuse-building-review requires an environment-only repair at the same audited HEAD")
+    runtime.require(all(task["status"] == "task_complete" for task in history["tasks"].values()),
+                    "reuse-building-review requires completed archived tasks")
+    state["tasks"] = history["tasks"]
+    state["task_id"] = history["task_id"]
+    state["fix_round"] = history["fix_round"]
+    state["evidence"] = {key: records for key, records in history["evidence"].items()
+                         if key not in {"building_audit", "building_audit_gate"}}
+    # Recheck historical evidence and the updated contract with restored task scope.
+    state.update(status="building_audit_pending", phase="building_audit",
+                 next_allowed_actions=NEXT["building_audit_pending"])
+    validate_evidence(state)
+    inspector.preflight_building_contract(args.artifact)
+
+
 def register_building_audit(state, state_path, worktree, report, artifact, revising):
     import runtime_harness as runtime
     import sdd_layout
@@ -1170,6 +1200,9 @@ def register_building_audit(state, state_path, worktree, report, artifact, revis
         try:
             inspector = runtime.Runtime(state, None, verify_report_layout, state_path=state_path)
             contract_ref = inspector.preflight_building_contract(artifact)
+            contract, _ = inspector.read_attachment(artifact)
+            runtime.configuration_only_repair(state, contract, worktree, report_metadata=content,
+                                              parent_audit_id=parent_id if revising else None)
         except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
             raise SystemExit(f"invalid Building Runtime contract: {exc}") from None
         runtime.verify_building_report_bindings(
@@ -1285,6 +1318,18 @@ def _main(args, path):
         print(state["status"])
         return
     validate_evidence(state)
+    if args.action == "reuse-building-review":
+        try:
+            reuse_building_review(args, state, path, selected_worktree)
+        except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"invalid Runtime environment repair: {exc}") from None
+        write(path, state)
+        sync_manifests(root, state)
+        with (root / "events.jsonl").open("a", encoding="utf-8") as events:
+            events.write(json.dumps({"action": "reuse-building-review", "to": state["status"],
+                                     "timestamp": datetime.now(timezone.utc).isoformat()}) + "\n")
+        print(state["status"])
+        return
     if args.action == "building-return":
         try:
             return_building_to_proposal(args, state, path)
@@ -1430,6 +1475,7 @@ def _main(args, path):
         state.setdefault("tasks", {})[task_id] = {"status":"building_incomplete", "parent_task_id":parent, "task_kind":"extension" if extension else "base", "task_spec_path":spec["path"], "task_spec_sha256":spec["sha256"], "affected_tasks":args.affected_task, "reusable_outputs":args.reusable_output, "invalidated_outputs":args.invalidated_output, "inheritance_constraints":args.inheritance_constraint, "next_allowed_actions":list(NEXT["building_incomplete"])}
         state["task_id"] = task_id
         state["fix_round"] = 0
+        state["next_allowed_actions"] = controller_actions(state, current)
         write(path, state); sync_manifests(path.parent, state); print(task_id); return
     if args.action == "allowed":
         action=args.allowed_action or args.value
