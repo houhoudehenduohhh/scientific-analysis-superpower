@@ -667,6 +667,53 @@ def execute_step(command, root, timeout, environment, secrets, stdout, stderr):
         return None, error if secrets else error + ": " + str(exc)
 
 
+def configuration_only_repair(state, contract, root, *, report_metadata=None, parent_audit_id=None):
+    """Verify a same-HEAD return to Building is limited to step environment changes."""
+    runs = state.get("runtime_history", [])
+    if not runs or runs[-1]["return_stage"] != "Building":
+        return None
+    prior = runs[-1]
+    original = prior["contract"]
+    if contract["code_commit"] != original["code_commit"]:
+        return None
+
+    verify_file(prior["contract_ref"])
+    recorded, _ = read_json(prior["contract_ref"]["path"])
+    require(recorded == original, "previous Runtime contract binding changed")
+
+    def without_environment(value):
+        return {**{key: item for key, item in value.items() if key not in {"run_id", "steps"}},
+                "steps": {name: {key: item for key, item in step.items() if key != "environment"}
+                          for name, step in value["steps"].items()}}
+
+    require(without_environment(contract) == without_environment(original)
+            and any(step.get("environment", {}) != original["steps"][name].get("environment", {})
+                    for name, step in contract["steps"].items()),
+            "return to Building requires a newly audited HEAD unless only Runtime step environment changes")
+    history = next((item for item in state.get("building_history", [])
+                    if item["run_id"] == original["run_id"]), None)
+    require(history and history["refs"] == state["refs"]
+            and history.get("spec_approval") == state.get("spec_approval"),
+            "Runtime environment repair requires unchanged approved Specs and archived Building review")
+    require(history["building_gate"]["audit"] == [prior["building_audit"]["report"]],
+            "Runtime environment repair differs from the previous Building Audit")
+    verify_file(prior["building_audit"]["receipt"])
+    require(prior["building_audit"]["binding"]["contract_sha256"] == prior["contract_ref"]["sha256"],
+            "previous Building Audit contract binding changed")
+    verify_file(prior["return_decisions"][-1]["receipt"])
+    verify_code(root, original["code_commit"])
+    verify_building_gate(history["building_gate"], history, root, original["code_commit"])
+    if report_metadata is not None:
+        if parent_audit_id is None and state.get("building_audit_revisions"):
+            previous = state["building_audit_revisions"][-1]["report"]
+            verify_file(previous)
+            parent_audit_id = markdown_value(Path(previous["path"]).read_text(encoding="utf-8-sig"), "audit_id")
+        markdown_field(report_metadata, "repair_scope", "runtime_environment")
+        markdown_field(report_metadata, "parent_audit_id",
+                       parent_audit_id or prior["building_audit"]["binding"]["audit_id"])
+    return history
+
+
 def verified_contract(contract, state, *, previous_nodes=None, previous_steps=None):
     matches(contract.get("run_id"), ID, "run ID")
     root = Path(text(contract.get("code_root"), "code_root")).resolve(strict=True)
@@ -1407,9 +1454,7 @@ class Runtime:
         prior_runs = self.state.get("runtime_history", [])
         require(all(contract["run_id"] != run["contract"]["run_id"] for run in prior_runs),
                 "new Runtime cycle requires a fresh run_id")
-        if prior_runs and prior_runs[-1]["return_stage"] == "Building":
-            require(contract["code_commit"] != prior_runs[-1]["contract"]["code_commit"],
-                    "return to Building requires a newly audited HEAD")
+        configuration_only_repair(self.state, contract, root)
         for name, executable in executables.items():
             verify_untracked_code(root, [*code_files[name].values(), executable], contract.get("python_environment"))
         for name, step in contract["steps"].items():
@@ -1543,9 +1588,7 @@ class Runtime:
                 decision = prior["return_decisions"][-1]["decision"]
                 require(presented_at > timestamp(decision["decided_at"]) and evidence["acceptance_ref"] != decision.get("decision_ref", decision["user_message_ref"]),
                         "new Building Audit and acceptance must follow the Runtime return decision")
-            if prior["return_stage"] == "Building":
-                require(contract["code_commit"] != prior["contract"]["code_commit"],
-                        "return to Building requires a newly audited HEAD")
+            configuration_only_repair(self.state, contract, root, report_metadata=report_metadata)
         if automatic:
             receipt = self.persist_automatic_decision(evidence)
         self.state["runtime"] = {

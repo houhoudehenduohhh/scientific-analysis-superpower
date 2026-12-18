@@ -473,3 +473,105 @@ def test_linked_worktree_keeps_registered_legacy_report_paths(tmp_path):
     accepted = json.loads(case.state.read_text(encoding="utf-8"))["runtime"]["audits"]["N01"]
     assert accepted["report"] == old_audit["report"]
     assert accepted["report"]["sha256"] == fingerprint(legacy)
+
+
+@pytest.mark.parametrize("auto", [False, True], ids=["manual", "auto"])
+def test_runtime_environment_repair_reuses_building_review_at_same_head(tmp_path, auto):
+    case = BatchedScenario(tmp_path)
+    batch = "B01"
+    if auto:
+        from test_auto_workflow import approve_auto, begin_runtime
+
+        approve_auto(case)
+        begin_runtime(case, batch, "T01")
+        case.cli("runtime-authorize")
+    else:
+        case.cli("init", "--build-plan", case.plan, "--evidence", case.approval(batch, "T01"))
+        case.build(batch, "T01")
+        case.authorize_steps("R01")
+    attempt = case.run_and_review("R01", route="Building")
+    authority = ({"decision_source": "proposal_authorization"} if auto else
+                 {"user_message_ref": "user-environment-return", "decided_at": now()})
+    decision = case.attachment("environment-return", {
+        "route": "Building", "reason": "SSH environment requires correction",
+        "step_run_hash": attempt["step_run_hash"], **authority,
+    })
+    case.cli("runtime-return", "R01", "--evidence", decision)
+    returned = json.loads(case.state.read_text(encoding="utf-8"))
+    original = returned["building_history"][-1]
+    prior_runtime = returned["runtime_history"][-1]
+    before = case.state.read_bytes()
+    case.cli("allowed", "reuse_building_review")
+    run_id = batch + "-env"
+    case.runtime_dir = case.state.parent.relative_to(case.root) / "runtime" / run_id
+    case.contract["run_id"] = run_id
+    contract_path = case.attachment("contract", case.contract)
+    case.cli("reuse-building-review", "--artifact", contract_path, denied="newly audited HEAD")
+    assert case.state.read_bytes() == before
+    step = case.contract["steps"]["R01"]
+    step["environment"] = {"SSH_FIXTURE_MODE": "corrected"}
+    step["resources"]["timeout_seconds"] = 16
+    case.attachment("contract", case.contract)
+    case.cli("reuse-building-review", "--artifact", contract_path, denied="newly audited HEAD")
+    assert case.state.read_bytes() == before
+    step["resources"]["timeout_seconds"] = 15
+    step["environment"] = {"PYTHONPATH": "unbound"}
+    case.attachment("contract", case.contract)
+    case.cli("reuse-building-review", "--artifact", contract_path, denied="loader environment variable")
+    assert case.state.read_bytes() == before
+    step["environment"] = {"SSH_FIXTURE_MODE": "corrected"}
+    case.attachment("contract", case.contract)
+
+    case.cli("reuse-building-review", "--artifact", contract_path)
+    state = json.loads(case.state.read_text(encoding="utf-8"))
+    assert state["status"] == "building_audit_pending"
+    assert state["tasks"] == original["tasks"]
+    assert state["evidence"]["building_audit_pending"] == original["evidence"]["building_audit_pending"]
+    assert "building_gate" not in state and "building_audit" not in state["evidence"]
+    assert state["building_history"][-1] == original
+    assert state["runtime_history"][-1] == prior_runtime
+    parent_id = "building-" + batch
+    audit_id = parent_id + "-env"
+    original_report = Path(prior_runtime["building_audit"]["report"]["path"])
+    report = original_report.read_text(encoding="utf-8").replace(parent_id, audit_id)
+    report_path = case.file("audits/building/B01-env.md", report)
+    before = case.state.read_bytes()
+    case.cli("transition", "--to", "building_audit_gate", "--evidence", report_path,
+             "--artifact", contract_path, denied="repair_scope")
+    assert case.state.read_bytes() == before
+    report_path.write_text(report.replace("parent_audit_id: <上一份审计 ID 或 null>",
+                                          "parent_audit_id: " + parent_id)
+                           + "\n- `repair_scope: runtime_environment`\n", encoding="utf-8")
+    case.cli("transition", "--to", "building_audit_gate", "--evidence", report_path, "--artifact", contract_path)
+    gate = json.loads(Path(original["building_gate"]["files"][0]["path"]).read_text(encoding="utf-8"))
+    gate["audit_binding"] = {"report_sha256": fingerprint(report_path),
+                             "contract_sha256": fingerprint(contract_path)}
+    new_gate = case.file(case.directory / "environment-gate.json", gate)
+    case.cli("gate", "--evidence", new_gate)
+    # A revision of the environment repair report still uses the same code review,
+    # and points to the immediate preceding audit in the revision chain.
+    revision_id = audit_id + "-r2"
+    revision_path = case.file("audits/building/B01-env-r2.md",
+                              report_path.read_text(encoding="utf-8")
+                              .replace("audit_id: " + audit_id, "audit_id: " + revision_id)
+                              .replace("parent_audit_id: " + parent_id, "parent_audit_id: " + audit_id))
+    case.cli("revise-building-audit", "--evidence", revision_path, "--artifact", contract_path)
+    gate["audit_binding"]["report_sha256"] = fingerprint(revision_path)
+    new_gate = case.file(case.directory / "environment-gate-r2.json", gate)
+    case.cli("gate", "--evidence", new_gate)
+    audit_id, report_path = revision_id, revision_path
+    case.building.update(audit_id=audit_id, accepted_audit_id=audit_id,
+                         report_sha256=fingerprint(report_path), contract_sha256=fingerprint(contract_path),
+                         report_presented_at=now(), accepted_at=now(), acceptance_ref="user-env-audit")
+    if auto:
+        case.cli("runtime-init")
+        case.cli("runtime-authorize")
+    else:
+        case.cli("runtime-init", "--artifact", contract_path, "--evidence", case.attachment("building", case.building))
+        case.authorize_steps("R01", message_ref="user-env-runtime")
+    case.run_and_review("R01")
+    active = json.loads(case.state.read_text(encoding="utf-8"))
+    assert active["runtime"]["contract"]["run_id"] == run_id
+    assert active["runtime"]["contract"]["code_commit"] == prior_runtime["contract"]["code_commit"]
+    assert active["runtime_history"][-1] == prior_runtime
+    assert git(case.root, "rev-parse", "HEAD").stdout.strip() == prior_runtime["contract"]["code_commit"]

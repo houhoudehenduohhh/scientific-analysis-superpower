@@ -167,6 +167,7 @@ Runtime 内返工记录绑定本次 `step_run_hash` 或审计 `scope_hash` 并�
 上下游产物同时受损时，用最早受影响且已有正式审计的节点作为本次 `runtime-return` 的范围。在同一份 `artifact_loss` 清单中列明该范围及其受影响下游的已审损失，`steps` 列出这些产物的生产步骤。Harness 在归档前核对受影响范围和未变更证据。下游步骤仍须等上游新审计获接受，再按模式登记新的重跑授权。
 
 返回 Building 或 Proposal 后，`state.json` 的 `building_history` 和 `runtime_history` 保留旧周期证据，新周期重新注册任务、累积任务修复轮次并生成 Building Audit。为新周期的账本、报告、合同、裁决、运行授权使用新路径，并采用新的 `audit_id` 和 `run_id`。返回 Building 时沿用现有已批准规格，以新提交经过 Building Audit 并按已获批执行模式登记新的接受与运行授权。
+仅修复 Runtime 合同中步骤的环境变量时，可以使用原受审 HEAD 与已通过的 Task Review、Overall Review。若已退回 Building 且本周期尚未建立任务，调用 `reuse-building-review --artifact <新合同.json>`；Harness 核对原合同、已归档审计和新合同的差异，只允许更新 `run_id` 及步骤的 `environment`，并要求实际环境变量发生变化。通过后恢复原代码审查证据至 `building_audit_pending`。独立 Building Auditor 必须验证修复后的实际环境与合同、确认科学口径不变，生成新报告，填写 `repair_scope: runtime_environment` 和原 `parent_audit_id`，再登记新 gate 和运行授权。已经进入 Building Audit 的同 HEAD 环境修复也使用这个报告要求。涉及代码或其他合同字段变化仍走正常返工流程。
 
 ### Runtime 用户规格变更裁决
 
