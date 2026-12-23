@@ -67,4 +67,11 @@ def current_review(path, key):
     if not path.is_file():
         return None
     record, _ = runtime.read_json(str(path))
-    return checked_review(record, key)
+    result = checked_review(record, key)
+    if "transferred_from" in record:
+        runtime.verify_file(record["transferred_from"])
+        source, _ = runtime.read_json(record["transferred_from"]["path"])
+        original = checked_review(source, source["review_key"])
+        runtime.require(result == {**original, "review_key": key},
+                        "transferred Proposal review differs from the original independent review")
+    return result

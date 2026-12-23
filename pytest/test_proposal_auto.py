@@ -240,3 +240,122 @@ def test_auto_action_projection_preserves_registration_and_review_boundaries(tmp
     # Manual mode retains the existing stage gate.
     state.pop("proposal_authorization")
     assert actions(state, "milestone_audit_gate") == ["wait_for_user_decision"]
+
+@pytest.mark.parametrize("return_from,mode", [("Runtime", "auto"), ("Building", "manual")])
+def test_joint_return_and_rebind_reuses_one_reviewed_user_approval(tmp_path, return_from, mode):
+    from test_auto_workflow import approve_auto, begin_runtime
+    from pathlib import Path
+
+    case = BatchedScenario(tmp_path)
+    if mode == "auto":
+        approve_auto(case)
+        begin_runtime(case, "B01", "T01")
+        case.cli("runtime-authorize")
+    else:
+        case.cli("init", "--build-plan", case.plan, "--evidence", case.approval("B01", "T01"))
+        case.build("B01", "T01", initialize=False)
+    if return_from == "Runtime":
+        attempt = case.run_and_review("R01", route="Building")
+        active = json.loads(case.state.read_bytes())
+        decision = {"decision_type": "user_spec_change", "route": "Proposal",
+                    "step_run_hash": attempt["step_run_hash"],
+                    "review_sha256": active["runtime"]["steps"]["R01"][-1]["review"]["receipt"]["sha256"]}
+        command = ("runtime-return", "R01")
+    else:
+        active = json.loads(case.state.read_bytes())
+        decision = {"route": "Proposal", "build_plan_sha256": hash_file(case.plan),
+                    "report_sha256": active["evidence"]["building_audit"][0]["sha256"]}
+        command = ("building-return",)
+
+    draft = tmp_path / ".tmp/replacement-draft"
+    candidate = draft / case.plan.name
+    text = case.plan.read_text(encoding="utf-8").replace(
+        "| T01 | scripts/build/main.py | 新增 |", "| T01 | scripts/build/main.py | 既有 |").replace(
+        "## 源数据、算法与输出", "## 源数据、算法与输出\nA revised scientific method.")
+    if mode == "manual":
+        text = text.replace("## 批准", "## 批准\n- execution_mode: manual")
+    case.file(candidate, text)
+    candidate_tasks = {}
+    for task_id, path in case.tasks.items():
+        candidate_tasks[task_id] = case.file(draft / path.relative_to(case.plan.parent),
+                                            path.read_text(encoding="utf-8"))
+    task_ids = list(candidate_tasks) if mode == "auto" else ["T01"]
+    approval = {"build_plan_sha256": hash_file(candidate), "execution_mode": mode, "batch_id": "B01",
+                "task_specs": {key: hash_file(candidate_tasks[key]) for key in task_ids},
+                "user_message_ref": "joint-user-approval", "approved_at": now()}
+    receipt = case.file(".tmp/joint-spec-approval.json", approval)
+    if return_from == "Runtime":
+        return_path = case.runtime_dir / "evidence" / "joint-return.json"
+    else:
+        return_path = case.state.parent / "joint-return.json"
+
+    def return_receipt():
+        return case.file(return_path, {**decision, "reason": "User explicitly approves the reviewed replacement",
+                                     "user_message_ref": approval["user_message_ref"],
+                                     "decided_at": approval["approved_at"],
+                                     "combined_spec_approval": {
+                                         "draft_plan": str(candidate),
+                                         "approval_receipt": {"path": str(receipt), "sha256": hash_file(receipt)}
+                                     }})
+
+    before = case.state.read_bytes()
+    case.cli(*command, "--evidence", return_receipt(), denied="passing")
+    assert case.state.read_bytes() == before
+    for scope in (["B01", "B02"] if mode == "auto" else ["B01"]):
+        review_pass(candidate, scope, draft)
+    # Registering the reviews after a user message cannot retroactively authorize
+    # this combined return.
+    case.cli(*command, "--evidence", return_receipt(), denied="must follow the independent Proposal review")
+    assert case.state.read_bytes() == before
+    approval["approved_at"] = now()
+    approval["user_message_ref"] = "joint-reviewed-version-approval"
+    case.file(receipt, approval)
+    case.cli(*command, "--evidence", return_receipt())
+
+    returned = json.loads(case.state.read_bytes())
+    assert returned["status"] == "proposal"
+    assert returned["next_allowed_actions"] == ["rebind_combined_proposal"]
+    allowed = json.loads(case.cli("allowed", "rebind_combined_proposal").stdout)
+    assert allowed["approval_receipt"] == str(receipt)
+    assert allowed["draft_plan"] == str(candidate)
+    entry = (returned["runtime_history"][-1]["return_decisions"][-1] if return_from == "Runtime"
+             else returned["building_history"][-1]["proposal_return"])
+    assert entry["combined_spec_approval"]["approval_receipt"]["sha256"] == hash_file(receipt)
+    for key, snapshot in returned["building_history"][-1]["spec_snapshots"].items():
+        assert hash_file(Path(snapshot["path"])) == snapshot["sha256"]
+
+    # Relocate identical reviewed specification bytes to the canonical paths.
+    case.plan.write_bytes(candidate.read_bytes())
+    for task_id, path in case.tasks.items():
+        path.write_bytes(candidate_tasks[task_id].read_bytes())
+    before = case.state.read_bytes()
+    source_review = Path(entry["combined_spec_approval"]["reviews"][0]["receipt"]["path"])
+    review_bytes = source_review.read_bytes()
+    source_review.write_bytes(review_bytes + b"\n")
+    case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", receipt,
+             spec_review_fixture=False, denied="combined Spec approval evidence differs")
+    assert case.state.read_bytes() == before
+    source_review.write_bytes(review_bytes)
+    # A different receipt with the same user message cannot replace the bound one.
+    forged = case.file(".tmp/other-joint-approval.json", approval)
+    case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", forged,
+             spec_review_fixture=False, denied="combined Spec approval evidence differs")
+    assert case.state.read_bytes() == before
+    old = case.plan.read_bytes()
+    case.plan.write_bytes(old + b"\nUnapproved change.\n")
+    case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", receipt,
+             spec_review_fixture=False, denied="exact reviewed replacement Plan")
+    assert case.state.read_bytes() == before
+    case.plan.write_bytes(old)
+    # Canonical-path review receipts are derived only from the exact registered
+    # independent draft reviews. No user reapproval or second reviewer is needed.
+    case.cli("proposal-rebind", "--build-plan", case.plan, "--evidence", receipt, spec_review_fixture=False)
+    rebound = json.loads(case.state.read_bytes())
+    assert rebound["status"] == "building_incomplete"
+    assert rebound["spec_approval"]["user_message_ref"] == approval["user_message_ref"]
+    assert rebound["spec_approval"]["approved_at"] == approval["approved_at"]
+    assert rebound["spec_approval"]["execution_mode"] == mode
+    assert rebound["refs"]["spec_approval"]["sha256"] == hash_file(receipt)
+    if mode == "auto":
+        assert rebound["proposal_authorization"]["approval"] == approval
+    case.cli("status")
