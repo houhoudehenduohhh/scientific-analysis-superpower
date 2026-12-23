@@ -259,3 +259,86 @@ def initialize_workspace(path):
             stream.write("*\n")
     except FileExistsError:
         pass
+
+
+def verify_assignment_worktree(main, supplied, folder, branch=None):
+    main, folder, checkout = Path(main), Path(folder), Path(supplied)
+    if (checkout.resolve() != checkout or not checkout.is_relative_to(folder)
+            or len(checkout.relative_to(folder).parts) != 2
+            or folder.resolve() != folder or not folder.is_relative_to(main)
+            or checkout not in registered_worktrees(main)
+            or discover_worktree(checkout) != checkout or common_dir(checkout) != common_dir(main)):
+        raise ValueError("assignment worktree binding mismatch")
+    if branch is not None and git(checkout, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip() != branch:
+        raise ValueError("assignment branch binding mismatch")
+    return checkout
+
+
+def assignment_branch(checkout, task, assignment):
+    import hashlib
+    return "refs/heads/sdd-parallel/" + hashlib.sha256(str(checkout).encode()).hexdigest()[:24] + "/" + task + "-" + assignment
+
+
+def create_assignment_worktree(main, folder, task, assignment, base):
+    folder = Path(folder)
+    if folder.resolve() != folder or inside(folder, main, "parallel worktree root", unit_paths=True) != folder:
+        raise ValueError("assignment worktree root is outside the approved workspace")
+    checkout = folder / task / assignment
+    if checkout.exists() or checkout.resolve() != checkout:
+        raise ValueError("assignment worktree already exists or is redirected")
+    checkout.parent.mkdir(parents=True, exist_ok=True)
+    branch = assignment_branch(checkout, task, assignment)
+    git(main, "worktree", "add", "--quiet", "-b", branch.removeprefix("refs/heads/"), str(checkout), base)
+    return verify_assignment_worktree(main, checkout, folder, branch)
+
+
+def require_pristine_assignment_worktree(main, supplied, commit, folder, branch=None):
+    checkout = verify_assignment_worktree(main, supplied, folder, branch)
+    if head(checkout) != commit or git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignored=matching").stdout:
+        raise ValueError("assignment worktree must be pristine before integration; preserve or remove only generated scratch files")
+    return checkout
+
+
+def remove_pristine_assignment_worktree(main, supplied, commit, folder, branch=None):
+    checkout = require_pristine_assignment_worktree(main, supplied, commit, folder, branch)
+    # The registered branch retains the reviewed commit even after the checkout retires.
+    git(main, "worktree", "remove", str(checkout))
+
+def verify_retired_assignment(main, item):
+    checkout = Path(item["worktree"])
+    if checkout.exists() or checkout.is_symlink() or checkout in registered_worktrees(main):
+        raise ValueError("retired assignment worktree unexpectedly exists or remains registered")
+    if git(main, "rev-parse", "--verify", item["branch"], check=False).stdout.strip() != item["head"]:
+        raise ValueError("retired assignment branch binding mismatch")
+
+
+def abandoned_assignment_path(worktree):
+    path = Path(worktree)
+    parts = list(path.parts)
+    indices = [index for index, part in enumerate(parts) if part == "parallel-worktrees"]
+    if len(indices) != 1 or len(parts) - indices[0] not in {3, 4}:
+        raise ValueError("invalid registered parallel worktree archive path")
+    parts[indices[0]] = "parallel-abandoned"
+    return Path(*parts)
+
+
+def move_abandoned_assignment(main, item, folder):
+    old = Path(item["worktree"])
+    target = abandoned_assignment_path(old)
+    archive_folder = target.parent.parent
+    if target.resolve() != target or inside(archive_folder, main, "abandoned assignment root", unit_paths=True) != archive_folder:
+        raise ValueError("abandoned assignment archive escapes registered functional unit")
+    if old.exists():
+        verify_assignment_worktree(main, old, folder, item["branch"])
+        if target.exists() or target.is_symlink():
+            raise ValueError("abandoned assignment archive already exists")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        git(main, "worktree", "move", str(old), str(target))
+    else:
+        if old in registered_worktrees(main):
+            raise ValueError("assignment worktree disappeared without a registered move")
+    return verify_assignment_worktree(main, target, archive_folder, item["branch"])
+
+
+def abandoned_status(checkout):
+    return git(checkout, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching").stdout

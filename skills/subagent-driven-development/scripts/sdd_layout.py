@@ -1,13 +1,17 @@
 """Validate the structured Proposal and its Git-scoped Building evidence."""
 
+import json
+import os
 from pathlib import Path, PurePosixPath
 import re
+import tempfile
 
 from runtime_harness import graph_order, markdown_lines_outside_code, plan_ids
 import sdd_unit_git as unit_git
 
 
 MARKER = "- path_schema: 1"
+FLOWCHART_HEADING = "## 执行流程图"
 ENTRY_HEADER = "| 任务 ID | 主入口路径 | 变更（新增／既有／迁移） |"
 RESULT_HEADER = "| 输出 ID | 输出名称 | 逻辑路径 | 内容与用途 | 生成阶段 | 验收依据 |"
 TASK_HEADER = "| 任务 ID | Task MD | 目的与边界 | 前置任务／产物 | 相关 AC |"
@@ -47,15 +51,19 @@ def section(content, heading):
     return lines[start:end]
 
 
-def structured_plan(content):
+def path_schema(content):
     markers = [line.strip() for line in document_lines(content)
                if re.match(r"^\s*-\s+path_schema\s*[:：]", line)]
     if not markers:
-        return False
-    require(markers == [MARKER] and MARKER in section(content, "## 项目目录结构"),
-            "Build Plan requires one '- path_schema: 1' in 项目目录结构")
-    return True
+        return 0
+    require(len(markers) == 1 and markers[0] in {MARKER, "- path_schema: 2"}
+            and markers[0] in section(content, "## 项目目录结构"),
+            "Build Plan requires one '- path_schema: 1' or '- path_schema: 2' in 项目目录结构")
+    return int(markers[0][-1])
 
+
+def structured_plan(content):
+    return bool(path_schema(content))
 
 def split_row(line):
     return [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip()[1:-1])]
@@ -147,6 +155,23 @@ def task_spec_path(plan_path, link, unit):
     return task
 
 
+def product_dependencies(task_rows, outputs):
+    """Resolve referenced products to their producer Task(s) using declared ACs."""
+    ac_owners = {ac: task for task, values in task_rows.items() for ac in plan_ids(values[3])}
+    referenced = set().union(*(plan_ids(values[2]) & outputs.keys() for values in task_rows.values()))
+    products = {}
+    for output in referenced:
+        _, _, _, stage, criteria = outputs[output]
+        stage = stage.strip("\x60")
+        require(stage in {"Building", "Runtime"},
+                f"dependent output {output} must specify Building or Runtime generation stage")
+        refs = set(re.findall(r"(?<![\w-])T\d+(?:-EXT\d+)?-AC\d+(?![\w-])", criteria))
+        require(refs and refs <= ac_owners.keys(),
+                f"dependent output {output} must reference its producing Task AC IDs")
+        products[output] = {"stage": stage, "owners": {ac_owners[ac] for ac in refs}}
+    return products
+
+
 def batch_plan(content):
     heading = "## 阶段性验收节点"
     if BATCH_NODES_HEADER not in {line.strip() for line in section(content, heading)}:
@@ -199,6 +224,15 @@ def batch_plan(content):
                     f"Runtime step {step} depends on a later or unknown node: {key}")
 
     dependencies = {task: plan_ids(values[2]) & task_rows.keys() for task, values in task_rows.items()}
+    # In the parallel schema, Building-produced artifacts also establish producer Task
+    # dependencies. This matters for tasks that create artifacts without owning a Runtime step.
+    if path_schema(content) == 2:
+        products = product_dependencies(task_rows, unique(
+            table(content, "### 拟得到的输出", RESULT_HEADER, allow_empty=True), "output ID"))
+        for task, values in task_rows.items():
+            for product in plan_ids(values[2]) & products.keys():
+                if products[product]["stage"] == "Building":
+                    dependencies[task].update(products[product]["owners"])
     graph_order({task: {"needs": sorted(needed)} for task, needed in dependencies.items()}, "task")
     assigned = set()
     for batch in batch_order:
@@ -262,10 +296,189 @@ def result_paths(content):
     return set(_logical_results(content).values())
 
 
-def proposal_layout(plan_path, *, validate_task=None, task_ids=None):
+
+def execution_graph(content):
+    """Derive the complete execution DAG from the plan's structured tables."""
+    tasks = unique(table(content, "## 任务清单", TASK_HEADER), "task ID")
+    steps = unique(table(content, "## Runtime 执行图", STEPS_HEADER), "Runtime step ID")
+    outputs = unique(table(content, "### 拟得到的输出", RESULT_HEADER, allow_empty=True), "output ID")
+    layout = batch_plan(content)
+    verify_graph(content, tasks, layout)
+    if layout:
+        nodes = layout["nodes"]
+        batches = layout["batches"]
+    else:
+        rows = unique(table(content, "## 阶段性验收节点", NODES_HEADER), "Runtime node ID")
+        nodes = {key: {"batch": "all", "build_needs": set(), "needs": plan_ids(values[2]),
+                       "steps": plan_ids(values[1])} for key, values in rows.items()}
+        batches = {"all": {"tasks": set(tasks), "nodes": set(nodes), "steps": set(steps), "needs": set()}}
+
+    identifiers = [*tasks, *steps, *outputs, *nodes]
+    require(len(set(identifiers)) == len(identifiers)
+            and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", key) for key in identifiers),
+            "execution graph requires distinct, valid Task, step, node, and output IDs")
+    graph = {}
+    step_nodes = {step: node for node, info in nodes.items() for step in info["steps"]}
+    prior_nodes = set()
+    for batch, scope in batches.items():
+        batch_gate = "building:" + batch
+        for task in scope["tasks"]:
+            needs = plan_ids(tasks[task][2])
+            require(needs <= tasks.keys() | outputs.keys(), f"unknown task dependency for {task}")
+            graph[task] = {"kind": "task", "batch": batch,
+                           "needs": sorted(needs | scope["needs"] | prior_nodes)}
+        graph[batch_gate] = {"kind": "building_gate", "batch": batch,
+                             "needs": sorted(scope["tasks"] | scope["needs"] | prior_nodes)}
+        for step in scope["steps"]:
+            task, needs, *_ = steps[step]
+            node = nodes[step_nodes[step]]
+            graph[step] = {"kind": "step", "batch": batch, "task": task,
+                           "needs": sorted(plan_ids(needs) | node["needs"] | {batch_gate})}
+        for node in scope["nodes"]:
+            info = nodes[node]
+            graph[node] = {"kind": "node", "batch": batch,
+                           "needs": sorted(info["steps"] | info["needs"])}
+        prior_nodes.update(scope["nodes"])
+
+    # For a Runtime product, the producer's relevant nodes must have been accepted.
+    for output, product in product_dependencies(tasks, outputs).items():
+        stage, owners = product["stage"], product["owners"]
+        if stage == "Building":
+            needs = owners
+        else:
+            producing_nodes = {owner: {step_nodes[step] for step, values in steps.items()
+                                       if values[0] == owner} for owner in owners}
+            require(all(producing_nodes.values()), f"Runtime output {output} has no producer Runtime node")
+            needs = set().union(*producing_nodes.values())
+        graph[output] = {"kind": "output", "stage": stage, "needs": sorted(needs)}
+
+    graph_order(graph, "execution")
+    return graph
+
+
+def execution_mermaid(content):
+    """Use validated identifiers in Mermaid syntax; ordering is deterministic."""
+    graph = execution_graph(content)
+    keys = graph_order(graph, "execution")
+    symbols = {key: f"g{index}" for index, key in enumerate(keys)}
+    labels = {"task": "Task", "step": "Runtime", "node": "验收", "output": "产物", "building_gate": "Building Audit"}
+    task_rows = unique(table(content, "## 任务清单", TASK_HEADER), "task ID")
+    node_header = (BATCH_NODES_HEADER if BATCH_NODES_HEADER in
+                   {line.strip() for line in section(content, "## 阶段性验收节点")} else NODES_HEADER)
+    node_rows = unique(table(content, "## 阶段性验收节点", node_header), "Runtime node ID")
+    purposes = {**{key: values[1] for key, values in task_rows.items()},
+                **{key: values[0] for key, values in node_rows.items()}}
+    unsafe = str.maketrans({'"': '″', '<': '＜', '>': '＞', '&': '＆', chr(96): '＇'})
+
+    def declaration(key, indent):
+        info = graph[key]
+        identifier = info.get("batch", "") if info["kind"] == "building_gate" else key
+        stage = f' {info["stage"]}' if info["kind"] == "output" else ""
+        identifier = "" if identifier == "all" else f" {identifier}"
+        purpose = " ".join(purposes.get(key, "").split()).translate(unsafe)
+        if len(purpose) > 64:
+            purpose = purpose[:64] + "…"
+        detail = f" · {purpose}" if purpose else ""
+        return f'{indent}{symbols[key]}["{labels[info["kind"]]}{stage}{identifier}{detail}"]'
+
+    lines = ["flowchart TD"]
+    batches = list(dict.fromkeys(graph[key]["batch"] for key in keys if "batch" in graph[key]))
+    for index, batch in enumerate(batches):
+        title = f"建设批次 {batch}" if batch != "all" else "本轮建设及运行"
+        lines.extend([f'    subgraph batch_{index}["{title}"]', "        direction TB"])
+        lines.extend(declaration(key, "        ") for key in keys if graph[key].get("batch") == batch)
+        lines.append("    end")
+    lines.extend(declaration(key, "    ") for key in keys if "batch" not in graph[key])
+    for key in keys:
+        for dependency in graph[key]["needs"]:
+            lines.append(f"    {symbols[dependency]} --> {symbols[key]}")
+        if graph[key]["kind"] == "step":
+            lines.append(f'    {symbols[graph[key]["task"]]} -. 对应 .-> {symbols[key]}')
+    return "\n".join(lines)
+
+
+def flowchart_span(content, *, required=True):
+    lines = document_lines(content)
+    positions = [index for index, line in enumerate(lines) if line.strip() == FLOWCHART_HEADING]
+    require(len(positions) <= 1, f"expected one Markdown section {FLOWCHART_HEADING}")
+    approval = next((index for index, line in enumerate(lines) if line.strip() == "## 批准"), None)
+    milestones = next((index for index, line in enumerate(lines) if line.strip() == "## 阶段性验收节点"), None)
+    require(approval is not None and milestones is not None and milestones < approval,
+            "Build Plan is missing milestone or approval section")
+    if not positions:
+        require(not required, f"Build Plan requires {FLOWCHART_HEADING}; run proposal-flowchart")
+        return approval, approval
+    start = positions[0]
+    require(milestones < start < approval, f"{FLOWCHART_HEADING} must follow milestones and precede approval")
+    end = next((index for index in range(start + 1, len(lines))
+                if re.match(r" {0,3}#{1,2}[ \t]", lines[index])), len(lines))
+    return start, end
+
+
+def flowchart_block(content):
+    return f"{FLOWCHART_HEADING}\n\n" + "\x60\x60\x60mermaid\n" + execution_mermaid(content) + "\n\x60\x60\x60\n\n"
+
+
+def verify_flowchart(content):
+    start, end = flowchart_span(content)
+    existing = "\n".join(content.splitlines()[start:end]).strip()
+    require(existing == flowchart_block(content).strip(),
+            f"{FLOWCHART_HEADING} differs from current structured dependencies; run proposal-flowchart")
+
+
+def reject_live_bound_plan(plan, unit):
+    worktrees = {*unit_git.registered_worktrees(unit), unit} if unit_git.root_repo(unit) else {unit}
+    for checkout in worktrees:
+        state = unit_git.state_path(checkout, plan)
+        if not state.exists() and not state.is_symlink():
+            continue
+        require(state.is_file() and state.resolve() == state, f"invalid bound Proposal ledger: {state}")
+        unit_git.reject_hardlink(state)
+        data = json.loads(state.read_text(encoding="utf-8"))
+        path = data.get("refs", {}).get("build_plan", {}).get("path")
+        require(isinstance(path, str) and Path(path).is_absolute() and isinstance(data.get("status"), str),
+                f"cannot identify bound Proposal in {state}")
+        if Path(path).resolve() == plan:
+            require(data["status"] == "proposal", "cannot regenerate a bound non-Proposal plan")
+
+
+def generate_flowchart(plan_path):
+    """Regenerate only the chart of a pending, non-live schema-2 Proposal."""
+    unit = unit_git.plan_root(plan_path)
+    plan = Path(plan_path).resolve(strict=True)
+    unit_git.reject_hardlink(plan)
+    original = plan.read_bytes()
+    content = original.decode("utf-8")
+    require(path_schema(content) == 2, "proposal-flowchart requires path_schema: 2")
+    decisions = [match[1].strip() for line in section(content, "## 批准")
+                 if (match := re.fullmatch(r" {0,3}- decision[ \t]*[:：](.*)", line))]
+    require(decisions in (["pending"], ["pending（pending / approved / rejected）"]),
+            "proposal-flowchart may modify only a pending draft")
+    reject_live_bound_plan(plan, unit)
+    proposal_layout(plan, verify_diagram=False)
+    start, end = flowchart_span(content, required=False)
+    lines = content.splitlines(keepends=True)
+    newline = "\r\n" if "\r\n" in content else "\n"
+    changed = "".join(lines[:start]) + flowchart_block(content).replace("\n", newline) + "".join(lines[end:])
+    if changed != content:
+        require(plan.read_bytes() == original, "Build Plan changed during diagram generation")
+        reject_live_bound_plan(plan, unit)
+        with tempfile.NamedTemporaryFile(mode="wb", dir=plan.parent, prefix=".flowchart-", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(changed.encode("utf-8"))
+        try:
+            require(plan.read_bytes() == original, "Build Plan changed during diagram generation")
+            os.replace(temporary, plan)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return {"build_plan": str(plan), "layout": "valid", "path_schema": 2,
+            "mermaid": execution_mermaid(changed)}
+
+
+def proposal_layout(plan_path, *, validate_task=None, task_ids=None, verify_diagram=True):
     plan_path = Path(plan_path).resolve()
     content = plan_path.read_text(encoding="utf-8")
-    require(structured_plan(content), "Build Plan requires '- path_schema: 1' for fresh Proposal")
+    require(structured_plan(content), "Build Plan requires path_schema: 1 or 2")
     unit = unit_git.plan_root(plan_path)
     tasks = unique(table(content, "## 任务清单", TASK_HEADER), "task ID")
     entries = {task_id: {} for task_id in tasks}
@@ -348,6 +561,8 @@ def proposal_layout(plan_path, *, validate_task=None, task_ids=None):
             "all Task MD files under specs/tasks must be indexed exactly once")
     graph_order({task: {"needs": sorted(spec["needs"])} for task, spec in expected.items()}, "task")
     verify_graph(content, tasks, layout)
+    if path_schema(content) == 2 and verify_diagram:
+        verify_flowchart(content)
     return expected, declarations
 
 

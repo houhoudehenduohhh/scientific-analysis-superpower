@@ -15,16 +15,16 @@ specs/
 
 新一轮直接在 `specs/` 下创建 `proposal-<序号>-<主题>/`。Build Plan 文件名用 `build_plan_p<序号>.md`，与本轮目录使用同一序号，并在功能单元内保持唯一。Harness 按该文件名定位 SDD 工作区。Task MD 放在本轮的 `tasks/` 下，由本轮计划用相对路径索引。
 
-Build Plan 记录目标、源数据、算法概括、拟得到的输出、项目目录结构、任务清单、Runtime 执行图和阶段性验收节点。Task MD 记录一个任务的目的、边界、输入、脚本、输出、验收条件、验证证据和上下游影响。
+Build Plan 记录目标、源数据、算法概括、拟得到的输出、项目目录结构、任务清单、Runtime 执行图、阶段性验收节点和自动生成的执行流程图。Task MD 记录一个任务的目的、边界、输入、脚本、输出、验收条件、验证证据和上下游影响。
 
 ## 执行顺序
 
 1. 确定一个最小功能单元，再按「Proposal 轮次与修订」确认本轮的规格写入位置。
-2. 与用户讨论目标、源数据、边界、算法方向和输出。
+2. 与用户讨论目标、源数据、边界、算法方向和输出。讨论 Runtime 并发时，核实实际执行环境及 CPU、内存、GPU、远端队列容量、步骤依赖和共享资源；确定适合本计划的并发额度与互斥条件。新 path_schema: 2 计划须在 Building 收尾的 Runtime 合同明确登记正整数 `max_parallel_steps`；步骤需要独占共享资源时声明 `resources.mutex`。
 3. 按模板生成或更新 Build Plan，在「目标与边界」写明 `功能单元 Git 根目录` 的绝对路径。若用户给的是上层目录，定位本轮实际开发的子目录。
 4. 按模板生成本轮 Task MD，并在 Build Plan 中索引。任务清单、Runtime 执行图和验收节点只登记本轮任务、步骤及节点。前轮 ID 用于追溯链接，跨轮产物在本轮作为输入说明。若承接前轮，在 Build Plan「目标与边界」汇总继承依据、本轮变化和重验范围。在关联 Task MD「上下游影响」链接具体的前轮 Proposal／Task、复用产物及对应验收记录，保留现有下游影响说明。复用前核对产物和验收状态，仍待验收的产物保持待验收。Building 收尾准备本轮 Runtime 合同时，把已验收并获准复用的前轮产物登记为合同输入，随合同一起接受 Building Audit。
-5. 写完或修改规格后，立即调用 Harness 的 [`proposal-review`](sdd-harness.md#proposal-规格审查)，一次校验 Build Plan、全部索引任务、AC、结构化路径和无环依赖图，并取得下一步动作。按「阶段性验收节点」表编写对应 Task Spec。后续实验依赖前期结果时，在计划和 Task MD 写明可据结果执行的决策条件、允许范围及必须返 Proposal 的情况。
-6. 若返回 `dispatch_proposal_reviewer`，在同一轮派发未参与起草的子 Agent，无需用户提醒。使用返回的提示词、`review_key`、Build Plan 和待批准的 Task MD，附用户已确认的决定。派发时省略 `model`，使用 Harness 返回的 `reasoning_effort`。将 Reviewer 的结论用 `proposal-review --evidence` 登记。
+5. 写完或修改任务、Runtime 及验收节点表后，先用 `proposal-flowchart <BUILD_PLAN>` 生成或更新「执行流程图」，并在提请批准时向用户呈现当前 Mermaid 图。图中包含批次、Task、Runtime 步骤、节点验收与前置产物的依赖关系。前置产物使用输出表中的 ID，输出表注明生成阶段（Building / Runtime）和生产该产物的 Task AC ID；当需要已有 Runtime 的产物时，消费 Task 必须处于生产节点获验收后的建设范围。图不能人工改写，表格实质变化必须重新生成。随后立即调用 Harness 的 [`proposal-review`](sdd-harness.md#proposal-规格审查)，一次校验 Build Plan、全部索引任务、AC、结构化路径和无环依赖图，并取得下一步动作。按「阶段性验收节点」表编写对应 Task Spec。后续实验依赖前期结果时，在计划和 Task MD 写明可据结果执行的决策条件、允许范围及必须返 Proposal 的情况。
+6. 若返回 `dispatch_proposal_reviewer`，在同一轮派发未参与起草的子 Agent，无需用户提醒。auto 的全部独立建设范围可并行发起规格审查，分别回收并登记各自的 review_key。使用返回的提示词、`review_key`、Build Plan 和待批准的 Task MD，附用户已确认的决定。派发时省略 `model`，使用 Harness 返回的 `reasoning_effort`。将 Reviewer 的结论用 `proposal-review --evidence` 登记。
 7. 若 Harness 返回 `revise_proposal`，按已明确的依据补齐规格。需由用户决定时，呈现具体问题、选项和取舍。将细化决定写回规格，重新校验，并在同一轮通过 Harness 派发复审。
 8. 当前范围的独立规格审查通过、Harness 返回 `present_spec_gate` 后，向用户展示规格、版本、审查结论和拟使用 Git 路径，并明确本轮默认采用 `auto`，用户可选择 `manual`；与规格批准一并确认，无需单独询问默认选项。
    - `auto`：完整 Build Plan 和全部 Task MD 均须定稿，使用 `proposal-review` 逐一审查计划中的建设批次（无分批计划审查全范围）。所有范围返回 `present_spec_gate` 后，用户一次明确批准完整版本、允许的运行范围、执行环境及执行模式，批准本轮在已确定条件内自动推进与返工。
@@ -33,11 +33,11 @@ Build Plan 记录目标、源数据、算法概括、拟得到的输出、项目
 
 ## 路径及验收节点
 
-- 在 Build Plan 的「项目目录结构」声明 `- path_schema: 1`，用主入口表为每个任务登记路径和新增、既有或迁移类型。每个 Task MD 用「主入口路径」字段写同样的路径。无主入口的任务也须明确声明。
+- 在 Build Plan 的「项目目录结构」声明 `- path_schema: 2`，用主入口表为每个任务登记路径和新增、既有或迁移类型。每个 Task MD 用「主入口路径」字段写同样的路径。无主入口的任务也须明确声明。
 - 新增或迁移的主入口及新增分析实现模块使用 `scripts/build/`。迁移时记录受影响的调用方。配置、pytest、冒烟入口与日志分别使用 `scripts/config/`、`scripts/pytest/`、`scripts/smoke_test/` 和 `scripts/logs/`。
 - 在 Build Plan 的「拟得到的输出」表填 `results/data/`、`results/plot/` 或 `results/smoke_test/` 下的逻辑文件路径。把读者需要的分组和文件名写入路径。运行与执行轮次的标识由 Harness 登记。
 - 所有节点各自通过节点审计。全部节点获接受后直接交付。
-- 新计划的校验及初始化须通过结构化路径检查。已初始化且仍绑定同一批准版本的旧工作区可以恢复。旧计划若尚未初始化，使用当前结构补齐并取得对应版本批准。
+- 新计划的校验及初始化须通过结构化路径检查。已初始化且仍绑定同一批准版本的旧工作区可以恢复。历史 path_schema: 1 Plan 仅可沿用完全匹配当前规格指纹的已登记 PASS；重新登记不同审查、首次审查或规格实质修改都须采用 path_schema: 2，生成流程图后重新审查和批准。旧计划若尚未初始化，使用当前结构补齐并取得对应版本批准。
 
 ## 门禁
 

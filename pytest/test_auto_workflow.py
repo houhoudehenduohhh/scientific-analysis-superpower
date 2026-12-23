@@ -4,8 +4,7 @@ import json
 from pathlib import Path
 
 from test_build_batches import BatchedScenario
-from test_proposal_auto import review_pass
-from test_proposal_paths import proposal_review, replace
+from test_proposal_paths import proposal_review, replace, seed_legacy_review
 from test_unit_git import git
 
 
@@ -20,14 +19,8 @@ def approve_auto(case):
     git(case.root, "commit", "--quiet", "-m", "approve complete auto proposal")
 
     for node in ("B01", "B02"):
-        query = proposal_review(case.plan, node)
-        assert query.returncode == 0, query.stderr
-        target = json.loads(query.stdout)
-        report = case.file(f".tmp/proposal-review-{node}.json", {
-            "review_key": target["review_key"], "reviewer": f"independent-{node}",
-            "verdict": "PASS", "blockers": [], "questions": [],
-        })
-        registered = proposal_review(case.plan, node, "--evidence", report)
+        seed_legacy_review(case.plan, node, reviewer=f"independent-{node}")
+        registered = proposal_review(case.plan, node)
         assert registered.returncode == 0, registered.stderr
         assert json.loads(registered.stdout)["next_action"] == "present_spec_gate"
 
@@ -135,7 +128,7 @@ def test_manual_to_auto_requires_fresh_approval_at_batch_handoff(tmp_path):
              denied="fresh Spec approval evidence")
     assert case.state.read_bytes() == original
     for scope in ("B01", "B02"):
-        review_pass(case.plan, scope, case.root / ".tmp")
+        seed_legacy_review(case.plan, scope)
     receipt = case.approval("B02", "T01", "T02", message_ref="user-approved-complete-proposal")
     value = json.loads(receipt.read_text(encoding="utf-8"))
     case.file(receipt, {**value, "execution_mode": "auto"})

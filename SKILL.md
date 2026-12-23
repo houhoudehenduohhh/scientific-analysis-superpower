@@ -18,19 +18,19 @@ Building 只能通过 SDD 入口完成。任何代码改动、编译检查或单
 
 进入 Building 后，按[前置与工作区规则](references/build-stage.md#前置与工作区)在获批功能单元内建立或复用独立 Git，记录基线和 SDD 工作区。Building 完成后按 [Build 门禁检查](references/build-gates.md)登记审计证据。
 
-SDD 状态由 [Harness](references/sdd-harness.md) 管理。协调者必须在每个任务和每轮修复前后使用 `sdd-harness.py` 检查合法状态转移。提示词不能单独改变阶段状态。
+SDD 状态由 [Harness](references/sdd-harness.md) 管理。协调者依据 Harness 返回的就绪任务、合法动作和分派绑定，持续派发及回收可以同时进行的实现、测试和审查。每次分派必须有明确的 Proposal、Task、Spec、Agent、工作树与证据路径绑定；多个并行写入 Agent 使用独立登记的工作树。协调者在每个任务和每轮修复前后使用 `sdd-harness.py` 检查状态。提示词不能单独改变阶段状态。
 
-到达 Runtime 交接后，按[运行规则](references/runtime-stage.md)调用同一个 Harness 的 Runtime 命令，从当前版本已接受的 Building Audit 和已登记的运行授权开始；auto 由 Harness 根据本轮 Proposal 授权登记，manual 取得独立用户裁决。节点审计和交付也由该入口推进。
+到达 Runtime 交接后，按[运行规则](references/runtime-stage.md)调用同一个 Harness 的 Runtime 命令，从当前版本已接受的 Building Audit 和已登记的运行授权开始；根据合法就绪步骤并行运行，对各完成尝试及时派发独立步骤审查；auto 由 Harness 根据本轮 Proposal 授权登记，manual 取得独立用户裁决。节点审计和交付也由该入口推进。
 
-状态必须显式记录。实现 Agent 中断、失败或返回非 DONE 时为 `building_incomplete`，禁止 Reviewer 完成判断、Final Review、Building Audit 和 Runtime。Task Reviewer 缺失时任务不能完成，Final Review 缺失时不能生成正式 Building Audit。最终回复必须列出当前状态、账本、任务 ID、提交范围、Task Review、Final Review 和 Building Audit 证据状态。
+状态必须按 Task 与其分派显式记录。实现 Agent 中断、失败或返回非 DONE 时，对应任务保持未完成；其依赖任务及当前范围 Final Review、Building Audit 和 Runtime 仍受门禁阻断。相互独立的就绪任务可以继续。Task Reviewer 缺失时任务不能完成，Final Review 缺失时不能生成正式 Building Audit。最终回复必须列出当前状态、账本、任务 ID、提交范围、Task Review、Final Review 和 Building Audit 证据状态。
 
-Task Review 返回 `CHANGES_REQUIRED` 或存在 Critical/Important finding 时，状态必须变为 `fix_round_pending`。此状态只能执行“派发修复 Agent → 写修复报告和测试证据 → 生成修复差异 → Re-review → 记录 ADDRESSED/NOT_ADDRESSED”。在五轮上限前，禁止结束回复、推进下一个任务、进入 Final Review、生成 Building Audit 或进入 Runtime。修复循环必须通过 `scripts/check-fix-loop`，否则保持在当前 Task。
+Task Review 返回 `CHANGES_REQUIRED` 或存在 Critical/Important finding 时，对应任务进入修复循环“派发修复 Agent → 修复报告和测试证据 → 修复差异 → 独立 Re-review”。按 Harness 管理每个任务的五轮上限，受影响的依赖任务不得推进。独立就绪任务继续执行。当前范围的任务未全部验收集成前，禁止宣称 Building 完成、进入 Final Review、生成 Building Audit 或进入 Runtime。
 
 ## 阶段路由
 
 | 当前证据 | 当前阶段 → 调用模块 | 本阶段产物与停止点 |
 |---|---|---|
-| 首次规划、规格缺失、尚待完成规格审查或裁决、补充分析或需实质修订科学方案/数据资格 | **Proposal** → [阶段规则](references/proposal-stage.md)；使用 [Build Plan](templates/build-plan.md) 和 [Task Spec](templates/task-spec.md) 模板，并通过 Harness 格式校验与 Proposal 独立规格审查 | 本轮 `specs/proposal-<序号>-<主题>/` 内的 Build Plan 和 Task MD；**停在 Spec Gate**，等用户选择执行模式并批准对应范围。 |
+| 首次规划、规格缺失、尚待完成规格审查或裁决、补充分析或需实质修订科学方案/数据资格 | **Proposal** → [阶段规则](references/proposal-stage.md)；使用 [Build Plan](templates/build-plan.md) 和 [Task Spec](templates/task-spec.md) 模板，并通过 Harness 格式校验与 Proposal 独立规格审查 | 本轮 `specs/proposal-<序号>-<主题>/` 内的 Build Plan、Task MD 及 Harness 生成并校验的执行流程图；**停在 Spec Gate**，呈现实际流程图及默认 auto／可选 manual 后等待批准。 |
 | 当前版本已通过格式校验和独立规格审查，但尚无用户批准 | **Spec Gate 等待** → 呈现本轮规格、未决事项与执行模式选项；若用户提出修改则返回 Proposal | 等待用户对最终版本及执行模式明确批准。 |
 | 当前总览与拟执行任务已获批准；计划任务未完成，或审计要求修改代码 | **Building** → [科研边界](references/build-stage.md) → [subagent-driven-development](skills/subagent-driven-development/SKILL.md)；其中按任务调用 TDD、实现 Agent、独立 Task Reviewer 与修复复审 | 代码、测试、提交及任务审查证据。SDD 任务全完后按其流程衔接整体 Review；遇方案/计划实质变更或五轮后仍有实质缺陷则停下交用户裁决。 |
 | 任务均完成，但当前提交尚无 Building Audit；或代码修复后旧报告已失效 | **Building Audit** → [SDD 最终 Review](skills/subagent-driven-development/references/final-review.md) → [Building Auditor Prompt](templates/building-auditor-prompt.md)；使用 [Building Audit 模板](templates/building-audit-report.md) | 先完成整体审查及最多一次实现缺陷修复与复审。计划正式运行时，按拟运行环境核实并审查 Runtime 合同，再将正式报告与合同登记到同一门禁；登记 Building Audit Gate，依执行模式取得用户接受或自动接受和运行授权。已完成的任务不重新派发。 |

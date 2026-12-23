@@ -1,6 +1,6 @@
 # Scientific Analysis Superpower
 
-面向科研统计分析的 Agent Skill：以**一个最小功能单元**为范围，先确定科学方案与实施计划，再按 [Superpowers](https://github.com/obra/superpowers) 的 Subagent-Driven Development（SDD）方式逐任务开发、测试和审查，最后对正式运行及结果分别留痕和审计。
+面向科研统计分析的 Agent Skill：以**一个最小功能单元**为范围，先确定科学方案与实施计划，再按 [Superpowers](https://github.com/obra/superpowers) 的 Subagent-Driven Development（SDD）方式按任务依赖并行开发、测试和审查，最后对正式运行及结果分别留痕和审计。
 
 根目录的 [SKILL.md](SKILL.md) 是调度入口：它根据现有 Spec、Git 提交、审计报告和用户裁决判断当前阶段，按需读取对应模块。本 README 介绍流程；实际执行以 `SKILL.md`、`references/` 和 `templates/` 为准。
 
@@ -31,10 +31,10 @@ flowchart TD
 
 | 阶段 | 主要工作 | 主要产物与停止点 |
 |---|---|---|
-| **Proposal** | 讨论研究目标、源数据、边界和算法方向，生成 Build Plan、Task MD 及无环 Runtime 步骤图。 | 本轮 `specs/proposal-<序号>-<主题>/` 下的 Build Plan 和 Task MD。停在 **Spec Gate**，等待用户批准当前版本。 |
-| **Building / SDD** | 在隔离的 Git 工作区按计划逐任务执行 TDD、实现、提交、独立 Task Review 和必要的修复复审。 | 代码、测试、临时技术账本及每任务一份人工验收报告；完成后进行完整分支审查。 |
+| **Proposal** | 讨论研究目标、源数据、边界和算法方向，生成 Build Plan、Task MD 及由 Harness 校验的无环执行流程图。 | 本轮 `specs/proposal-<序号>-<主题>/` 下的 Build Plan 和 Task MD。停在 **Spec Gate**，等待用户批准当前版本。 |
+| **Building / SDD** | 在受控 Git 工作区按任务依赖开展并行 TDD、实现、提交、独立 Task Review、集成和修复复审。 | 代码、测试、临时技术账本及每任务一份人工验收报告；完成后进行完整分支审查。 |
 | **Building Audit** | 一名独立 Reviewer 追溯 Spec、Plan、代码、测试及任务审查，形成正式报告。 | `audits/building/` 下的报告绑定当前提交，汇总并链接各任务人工报告；按执行模式在 **Building Audit Gate** 登记接受或等待用户裁决。 |
-| **Runtime** | 按获准的步骤图执行；每步自动独立审查，运行条件问题最多五轮修复复审。 | 正式结果、运行日志及 SDD 工作区的逐步事实记录。只有经独立审查的步骤才能解锁同节点依赖。 |
+| **Runtime** | 按获准的步骤图并行执行已就绪步骤；每步自动独立审查，运行条件问题最多五轮修复复审。 | 正式结果、运行日志及 SDD 工作区的逐步事实记录。只有经独立审查的步骤才能解锁同节点依赖。 |
 | **Runtime Audit** | 每个验收节点独立审查，auto 自动登记通过，manual 由用户裁决。 | `audits/runtime/` 留存绑定 `run_hash` 的节点报告。全部节点接受后进入 Runtime Finish。 |
 | **Runtime Finish** | 整理已获接受的结果、复现信息、解释边界和限制。 | `reports/` 下的最终交付说明；不新增计算。 |
 

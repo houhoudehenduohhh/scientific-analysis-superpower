@@ -37,9 +37,17 @@ and reconcile every dispatched subagent with the pending evidence.
 
 A progress update belongs in commentary while Building remains active.
 
-Run `scripts/check-fix-loop` after every Task Review that reports
-`CHANGES_REQUIRED` or Critical/Important findings. Until it passes, keep the
-current task active and do not report completion or dispatch the next task.
+For `path_schema: 2`, use the parallel Building entry and commands in
+[Building boundaries](../../references/build-stage.md). Query `building-ready`,
+dispatch each dependency-ready task or independent assignment to its registered
+worktree, and collect and review results as they arrive. Repair only affected
+tasks while continuing independent ready tasks. The historical serial registration,
+transition and `check-fix-loop` procedures below apply to legacy serial ledgers
+only; the TDD, review and completion principles apply to both paths. Use
+[implementer-prompt.md](implementer-prompt.md) and the
+[task-reviewer-prompt.md](task-reviewer-prompt.md) with the assigned Task MD,
+AC scope, registered paths, BASE..HEAD diff and evidence. For overall review,
+use the [Final Review instructions](references/final-review.md).
 
 Initialize and update the plan state with `scripts/sdd-harness.py`. Do not
 advance a task or phase by prose alone. A rejected transition blocks that
@@ -53,7 +61,7 @@ header, and section order. A failed layout check blocks dispatch. It is a
 format gate only and does not replace the task's scientific or engineering
 review.
 
-Execute plan by dispatching a fresh implementer subagent per task, a task review (spec compliance + code quality) after each, and a broad whole-branch review at the end. For scientific analysis, read [Building boundaries](../../references/build-stage.md) first; the final review produces a Building Audit report. Apply the manual or auto gate disposition described above.
+Execute the plan with fresh implementers, independent task reviews (spec compliance + code quality), and a broad whole-branch review at the end. A schema 2 Task may have multiple independent assignments; the required integrated Task review covers all of its acceptance criteria. For scientific analysis, read [Building boundaries](../../references/build-stage.md) first; the final review produces a Building Audit report. Apply the manual or auto gate disposition described above.
 
 Every Implementer follows the TDD contract in `implementer-prompt.md` for
 code or behavior changes: RED, GREEN, REFACTOR, focused tests, applicable
@@ -110,7 +118,7 @@ digraph when_to_use {
 }
 ```
 
-## The Process
+## The Process (historical serial ledgers)
 
 ```dot
 digraph process {
@@ -152,7 +160,7 @@ digraph process {
 }
 ```
 
-## Setup
+## Setup (historical serial ledgers)
 
 Use the functional-unit Git root declared in the approved Build Plan. Before preparing
 a workspace, check for an existing Harness state in its registered worktrees and resume
@@ -199,7 +207,7 @@ ledger.
 For scientific analysis, rulings cannot change an approved scientific
 decision or materially rewrite the Build Plan without user approval.
 
-## The Task Loop
+## The Task Loop (historical serial ledgers)
 
 **Small same-shape work:** when the plan lists several small edits of the
 same kind across files, read [references/batching.md](references/batching.md)
@@ -255,7 +263,6 @@ and fix-round diffs need it.
   a pointer to that ledger entry in the dispatch.
 - Record the implementer's agent identity from the dispatch result —
   fix-loop rounds 1-3 resume this agent.
-- Never dispatch multiple implementation subagents in parallel (conflicts).
 
 Template: [implementer-prompt.md](implementer-prompt.md)
 

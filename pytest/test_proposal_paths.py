@@ -101,12 +101,64 @@ def proposal_review(plan, *args):
                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
 
+def legacy_review_target(plan, scope):
+    """Resolve the exact historical review key for a schema-1 fixture."""
+    sys.path.insert(0, str(SCRIPTS))
+    try:
+        import sdd_layout as layout
+        import sdd_proposal_review as review
+        import sdd_unit_git as unit_git
+    finally:
+        sys.path.pop(0)
+    plan = Path(plan).resolve()
+    content = plan.read_text(encoding="utf-8")
+    assert layout.path_schema(content) == 1
+    unit = unit_git.plan_root(plan)
+    tasks, _ = layout.proposal_layout(plan)
+    scopes = layout.batch_plan(content)
+    if scopes is None:
+        assert scope is None
+    else:
+        assert scope in scopes["batches"]
+        tasks = {task: tasks[task] for task in scopes["batches"][scope]["tasks"]}
+    return review.review_target(unit, plan, tasks, scope)
+
+
+def seed_legacy_review(plan, scope=None, *, reviewer="fixture-historical-independent-reviewer"):
+    """Seed a pre-upgrade PASS rather than bypass the new proposal-review gate."""
+    target, key, path = legacy_review_target(plan, scope)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_text(json.dumps({
+            "review_key": key, "reviewer": reviewer, "verdict": "PASS", "blockers": [], "questions": [],
+            "registered_at": datetime.now(timezone.utc).isoformat(),
+        }), encoding="utf-8")
+    return key
+
+
+def upgrade_draft_flowchart(plan):
+    """Generate the required chart on a schema-2 pending fixture."""
+    replace(plan, "- path_schema: 1", "- path_schema: 2")
+    result = subprocess.run([sys.executable, str(HARNESS), "proposal-flowchart", str(plan)],
+                            capture_output=True, text=True, encoding="utf-8",
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    assert result.returncode == 0, result.stderr
+    return result
+
+
 def register_fixture_review(plan, approval_path):
     approval_file = Path(approval_path)
     if not approval_file.is_file():
         return
     approval = json.loads(approval_file.read_text(encoding="utf-8"))
     scope = approval.get("batch_id")
+    if Path(plan).is_file() and "- path_schema: 1" in Path(plan).read_text(encoding="utf-8"):
+        # Model an already reviewed historical Plan in legacy serial integration tests.
+        try:
+            seed_legacy_review(plan, scope)
+        except (AssertionError, SystemExit, ValueError, KeyError, TypeError, OSError):
+            pass  # Invalid plans and invalid approval scopes are intentional in some tests.
+        return
     args = [scope] if scope else []
     result = proposal_review(plan, *args)
     # Invalid plans and invalid approval scopes are intentional in some tests.

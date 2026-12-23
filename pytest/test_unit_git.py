@@ -13,7 +13,7 @@ from threading import Barrier
 
 import pytest
 
-from test_proposal_paths import proposal_review, register_fixture_review, replace, write_proposal
+from test_proposal_paths import proposal_review, register_fixture_review, replace, upgrade_draft_flowchart, write_proposal
 
 
 REPO = Path(__file__).parents[1]
@@ -101,6 +101,7 @@ def test_proposal_review_controls_dispatch_and_building(parent):
     plan, task, approval = plan_and_approval(unit)
     replace(plan, "decision: approved", "decision: pending\n- approved_by:")
     replace(task, "approval_status: approved", "approval_status: pending")
+    upgrade_draft_flowchart(plan)
     result = proposal_review(plan)
     assert result.returncode == 0, result.stderr
     dispatch = json.loads(result.stdout)
@@ -126,6 +127,9 @@ def test_proposal_review_controls_dispatch_and_building(parent):
 
     replace(plan, "decision: pending\n- approved_by:", "decision: approved")
     replace(task, "approval_status: pending", "approval_status: approved")
+    current_receipt = json.loads(approval.read_text(encoding="utf-8"))
+    current_receipt.update(build_plan_sha256=hash_file(plan), task_specs={"T01": hash_file(task)})
+    file(approval, json.dumps(current_receipt))
     denied = cli("prepare-git", plan, "--evidence", approval, spec_review_fixture=False)
     assert denied.returncode and "passing Proposal review" in denied.stderr
     denied = build(unit, plan, approval, spec_review_fixture=False)

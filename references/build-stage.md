@@ -27,4 +27,34 @@
 - 每个任务由独立 Reviewer 对契约符合性和代码质量作双重结论，Agent 在已批准计划内自动完成任务级修复及局部复审，不设置逐任务人工门禁。每任务最多五轮；仍有实质缺陷时暂停依赖任务，带完整证据交用户决定。非阻断问题如实列入最终报告。auto 随通过审计自动接受并保留限制，manual 等用户接受。
 - 本次建设范围的全部任务结束后，按 [最终 Review 规则](../skills/subagent-driven-development/references/final-review.md)由一名独立 Reviewer 审查当前建设范围的整段代码变更；可修复的实现缺陷最多集中修复一次并局部复审。初审与复审先存 SDD 临时工作区；循环结束后才在获批功能单元根目录的 `audits/building/` 直接形成一份 [正式 Building Audit 报告](../templates/building-audit-report.md)，关联当前 Spec、Plan、代码提交、任务审查和验证证据。有正式运行步骤的节点在审计收尾前，按拟执行环境核实实际输入和依赖并准备 Runtime 合同，独立审计须覆盖合同。将通过报告及合同一起登记并完成 Building gate，在对话呈现实现结果、审查结论、未验证范围及 Runtime 授权事项，附正式报告入口。manual 随后停在用户裁决处。auto 对通过报告按 Proposal 授权登记并进入 Runtime，仍需改变规格或达到修复上限的缺陷交用户裁决。
 
+- 新 path_schema: 2 计划的 Runtime 合同必须明确写正整数 `max_parallel_steps`，由获批执行环境中可用的 CPU、内存、GPU、远端队列额度和单个步骤的资源消耗共同确定；有共享写入位置或独占设备时在相应步骤的 `resources.mutex` 声明相同资源名称。Building Auditor 核对该并发额度和互斥设置适合实际环境。
 - 需要 API 认证的步骤在 Runtime 合同中登记凭据名称与用途，并提供只读认证探针。Harness 在登记通过的 Building Audit 前用正式执行的启动机制验证探针，详见[合同凭据字段](sdd-harness.md#api-凭据)。
+
+
+## 并行 Building（path_schema: 2）
+
+新规范使用 `building-ready` 查询本轮所有 Task 的允许动作和阻断依赖，旧规范可继续串行恢复。简单 Task 只需一次分派；独立 AC 或互不冲突的模块可登记多个 Implementer。所有并发写入分派各自使用注册的任务工作树。
+
+所有命令使用同一个主 Harness 状态文件。JSON 回执位于该状态目录的 `building/parallel-evidence/`。
+
+| 命令 | 身份、证据与效果 |
+|---|---|
+| `building-dispatch STATE TASK --evidence REQUEST.json` | 请求包含唯一 `assignment_id`、协调者预分配的 `agent`、精确 `acs`、`write_paths`（相对文件路径）。Harness 创建注册工作树，返回 BASE、Spec 指纹和分派的证据目录。 |
+| `building-bind-agent STATE ASSIGNMENT --evidence BIND.json` | 派发后，协调者根据平台返回身份登记 `assignment_id`、`dispatch_agent`、实际 `agent`。回执写入分派返回的 `evidence_dir`。 |
+| `building-collect STATE ASSIGNMENT --evidence RESULT.json` | 回执包含 `assignment_id`、`agent`、`task_id`、`spec_sha256`、`worktree`、`base`、`head`、`acs`、`tests`，保存在该分派的 `evidence_dir`。校验实际 HEAD、祖先关系和改动文件范围。 |
+| `building-assignment-review STATE ASSIGNMENT --evidence REVIEW.json` | 独立 Reviewer 审查 BASE..HEAD 和 TDD 证据；绑定分派、任务、Spec、`head`、`acs`、`reviewer`、`verdict`（PASS / CHANGES_REQUIRED），写入对应 `evidence_dir`。 |
+| `building-integrate STATE TASK` | 确认完整 AC、复审与合并条件，在独立 Git 对象中构造集成结果；冲突阻断，不部分推进主工作树。干净子工作树安全移除，保留分支及受审提交。单分派 Task 可以将独立审查合并到集成 Task Review。 |
+| `building-task-review STATE TASK --evidence REVIEW.json` | 独立 Task Reviewer 审核集成 HEAD、全部 AC、集成测试；回执位于 `building/parallel-evidence/tasks/<TASK>/`，绑定 `task_id`、`spec_sha256`、`head`、`reviewer`、`verdict`、`acs`、`tests`。PASS 才完成 Task。 |
+
+每条测试记录包含 `phase`（red / green / integration / regression）、`command`、`exit_code`、`log`（path、sha256）。Implementer 提供 RED/GREEN 或明确的 `tdd_exception` 与 GREEN；集成 Task Review 需要 integration 成功。日志与该角色的回执存入指定证据目录，不能复用其他分派或角色的文件。
+
+分派 Review 指出 CHANGES_REQUIRED 后另建修复分派，沿用原 AC 和写入范围，追加 `repair_of` 指向失败分派。集成 Task Review 不通过时，在当前主工作树提交基础上继续修复。每 Task 最多五轮。独立审查、修复回执和复审结果均保留，其他不依赖该任务的工作仍可推进。
+
+Building gate 核对每个 Task 集成 BASE..HEAD、Spec、独立审查和测试证据；progress.md 保留既有格式。完整建设范围的 Final Review 与 Building Audit 继续执行。Harness 校验路径、受审提交及登记的 Agent 身份；直接文件访问权限由执行平台控制。
+
+
+### 并行返工与中断恢复
+
+- 仅当协调者确认 Implementer 已停止时，使用 `building-abandon STATE ASSIGNMENT --evidence ABANDON.json`。回执位于分派证据目录，精确填写 assignment_id、agent、task_id、spec_sha256、worktree、base、confirmed_inactive=true 和 reason。Harness 将原注册分支工作树完整移动至同功能单元的隔离归档，保存 HEAD、状态和文件指纹。脏文件和未受审提交保留，不进入新任务。随后从当前绑定主 HEAD 创建 `repair_of` 原分派的替代任务，计入修复额度。
+- 集成前登记完整 merge intent（主 HEAD、合并提交、分派 HEAD 和待退役工作树）。如果中断发生在快进提交或工作树退役期间，重试同一 `building-integrate` 即可按意图复核合并父链与树内容并补齐退役证据。未绑定的主工作树提交不得成为新的开发或审计基线。
+- Final Review 为 CHANGES_REQUIRED 时，可使用一次 `building-reopen STATE --evidence REQUEST.json`。请求包含 `tasks`（Review 明确指出的已完成 Task ID）及 `overall_review`（path、sha256，绑定当前主 HEAD）。Harness 将这些 Task 返回返工，保留已审证据，仍须走分派、集成测试和复审；重新完成后再执行 Final Review。修改后的代码不能绕过任务或整体审查。
