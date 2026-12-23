@@ -173,10 +173,34 @@ Runtime 内返工记录绑定本次 `step_run_hash` 或审计 `scope_hash` 并�
 
 步骤已登记需修复或证据不足的独立审查，用户明确批准改变验收边界时，使用 `runtime-return <step_id> --evidence <裁决.json>`。裁决登记 `decision_type: user_spec_change`、`route: Proposal`、当前 `step_run_hash`、原步骤审查 JSON 回执的 `review_sha256`、具体更改原因 `reason`、本次批准消息 `user_message_ref` 和带时区的 `decided_at`。已有回收复审时，同时登记其 JSON 回执的 `recovery_review_sha256`。
 
-Harness 验证当前尝试与审查身份、用户消息和时间顺序。节点已有正式审计、步骤已被重新打开或仍有活动尝试时，此裁决无法登记。退回时归档旧运行，原审查结论和产物供新版规格核验复用。普通失败继续按独立审查路由处理。新版规格需取得独立批准，再调用 `proposal-rebind`。
+Harness 验证当前尝试与审查身份、用户消息和时间顺序。节点已有正式审计、步骤已被重新打开或仍有活动尝试时，此裁决无法登记。退回时归档旧运行，原审查结论和产物供新版规格核验复用。普通失败继续按独立审查路由处理。新版规格须取得明确批准，再调用 `proposal-rebind`；若同一用户消息明确批准旧周期回退和已审新版，使用下述联合授权。
 
 ### 重新绑定 Proposal
 
-返回 Proposal 时，Harness 先将已批准的 Build Plan 和 Task MD 快照写入 `<state.json 所在目录>/history/<旧周期 ID>/`。此后可在规范路径修订文档，使用 `status` 查看归档。用户批准修订版后，将文档的 `decision` 和 `approval_status` 更新为 `approved`，计算最终 SHA-256。`proposal-rebind` 接收 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区的时间）和 `user_message_ref`（新版 Spec 的单独批准。Runtime 返回时须晚于返工裁决）。manual 分批计划须登记当前获批的 `batch_id`；重新选择 auto 时新批准 JSON 覆盖全范围 Task MD。换绑时以所选工作树当前 Git 提交为新一轮基线，只核对本轮获批任务的主入口标记。已有常规文件应标为「既有」，尚未纳入基线的入口按计划标为「新增」或「迁移」。正式通过的 Building Audit 登记前按同一基线复核。重绑定后逐个注册这些 Task MD 并走完整 Building 流程。新的 `runtime-init` 接受记录用 `spec_approval_ref` 引用本次批准消息，按新获批模式另行登记运行授权。
+返回 Proposal 时，Harness 先将已批准的 Build Plan 和 Task MD 快照写入 `<state.json 所在目录>/history/<旧周期 ID>/`。此后可在规范路径修订文档，使用 `status` 查看归档。用户批准修订版后，将文档的 `decision` 和 `approval_status` 更新为 `approved`，计算最终 SHA-256。`proposal-rebind` 接收 `build_plan_sha256`、`task_specs`（完整任务 ID 到 SHA-256 的映射）、`approved_at`（含时区的时间）和 `user_message_ref`（新版 Spec 批准消息。普通 Runtime 返回时须晚于返工裁决；联合授权按下述规则核对）。manual 分批计划须登记当前获批的 `batch_id`；重新选择 auto 时新批准 JSON 覆盖全范围 Task MD。换绑时以所选工作树当前 Git 提交为新一轮基线，只核对本轮获批任务的主入口标记。已有常规文件应标为「既有」，尚未纳入基线的入口按计划标为「新增」或「迁移」。正式通过的 Building Audit 登记前按同一基线复核。重绑定后逐个注册这些 Task MD 并走完整 Building 流程。新的 `runtime-init` 接受记录用 `spec_approval_ref` 引用本次批准消息，按新获批模式另行登记运行授权。
 
 已开始但没有结束记录的尝试须先核对进程。确认已停后，用 `run_id`、`step_id`、`attempt`、`started_at`、`confirmed_not_running: true`、`operator`、`reason` 和 `observed_at` 登记中断。该尝试仍须经过独立步骤审查才可重试。
+
+
+### Proposal 联合授权
+
+普通返工保留两个裁决对象。已明确批准的新版 Spec 在 Harness 内完成换绑，无需另行确认绑定。旧周期尚待返回、且用户已经审阅通过独立规格审查的新版草案时，可以在同一次真实用户回复中明确批准「结束旧版并返回 Proposal」及「批准新版、按 auto 或 manual 执行」。
+
+1. 暂存新版 Build Plan 与相对路径的 Task MD 于同一功能单元内的独立草案目录，保持旧版绑定路径及内容完整。按新版所选模式登记全部必需的独立 Proposal 审查 PASS，再请用户确认两个批准对象。
+2. 存储新版 Spec 批准 JSON，明确填写 `execution_mode`、最终 Plan 与任务指纹、真实用户消息和时间。普通的 `building-return` 或 `runtime-return` 裁决仍绑定当前旧周期证据，并追加以下对象。两个裁决使用同一真实用户消息、同一批准时间，不另造消息身份。
+
+```json
+{
+  "combined_spec_approval": {
+    "draft_plan": "<独立暂存的新版 Build Plan 绝对路径>",
+    "approval_receipt": {
+      "path": "<新版 Spec 批准 JSON 绝对路径>",
+      "sha256": "<该批准回执的 SHA-256>"
+    }
+  }
+}
+```
+
+3. Harness 在旧周期回退前核验新版完整批准及独立审查。只允许批准时间晚于或等于已登记审查时间的确切新版，保留原回执并归档旧周期。 返回后 Harness 给出 `rebind_combined_proposal` 唯一下一动作，协调者直接执行换绑操作，无需再次询问。
+4. 将暂存的已批准 Plan 和 Task MD 原样复制到原绑定的规范路径，不改内容，保留草案和独立审查回执直到换绑成功。使用同一新版批准 JSON 调用 `proposal-rebind --build-plan <规范 Plan> --evidence <批准 JSON>`。Harness 核对归档联合授权、版本、模式及审查指纹，并在内容完全相同时将原独立审查绑定到规范路径。已有新审查要求修改时暂停处理。
+5. 只有上述精确绑定可以复用回退消息。草案实质修改、缺少有效独立审查、批准对象不清或回执不一致时，须按普通 Proposal 流程取得对应授权。普通回退仍要求新的新版批准消息。

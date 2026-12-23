@@ -1159,6 +1159,9 @@ def test_return_to_proposal_rebind_requires_new_approval_and_preserves_history(s
         approval["user_message_ref"] = legacy_auth["user_message_ref"]
         scenario.file(".tmp/revised-spec-approval.json", approval)
         scenario.cli("proposal-rebind", "--build-plan", plan, "--evidence", evidence, denied="fresh Spec approval")
+    approval["user_message_ref"] = returned["runtime_history"][-1]["return_decisions"][-1]["decision"]["user_message_ref"]
+    scenario.file(".tmp/revised-spec-approval.json", approval)
+    scenario.cli("proposal-rebind", "--build-plan", plan, "--evidence", evidence, denied="fresh Spec approval")
     approval["user_message_ref"] = "user-approves-revised-scope"
     scenario.file(".tmp/revised-spec-approval.json", approval)
     scenario.cli("proposal-rebind", "--build-plan", plan, "--evidence", evidence)

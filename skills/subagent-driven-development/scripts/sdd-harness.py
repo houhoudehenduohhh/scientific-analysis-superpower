@@ -62,7 +62,7 @@ ACTION_TARGETS = {
  "dispatch_milestone_audit":{"milestone_audit_pending"}, "advance_next_batch":{"proposal"},
  "dispatch_runtime_finish":{"runtime_finish_pending"}, "reuse_building_review":{"building_audit_pending"},
  "repair_building_audit":{"building_incomplete"}, "register_building_gate":{"building_audit_gate"}, "initialize_runtime":{"runtime_authorization_pending"}, "accept_runtime_audit":{"runtime_step_pending","runtime_finish_pending","batch_complete_pending"},
- "rebind_authorized_node":{"building_incomplete"}, "return_runtime":{"runtime_step_pending","runtime_authorization_pending"}}
+ "rebind_authorized_node":{"building_incomplete"}, "rebind_combined_proposal":{"building_incomplete"}, "return_runtime":{"runtime_step_pending","runtime_authorization_pending"}}
 
 BUILDING_RETURN_STATES = PHASE_STATUSES["building"] | PHASE_STATUSES["building_audit"]
 for status in BUILDING_RETURN_STATES - {"user_decision_pending"}:
@@ -119,12 +119,26 @@ def automatic_building_repair_available(state):
     return True
 
 
+def current_proposal_return(state):
+    history = state.get("building_history", [])
+    if history and history[-1].get("proposal_return"):
+        return history[-1]["proposal_return"]
+    runs = state.get("runtime_history", [])
+    if runs and not runs[-1].get("batch_completed_at") and runs[-1].get("return_decisions"):
+        return runs[-1]["return_decisions"][-1]
+    return None
+
+
 def controller_actions(state, status):
     import sdd_auto
     import runtime_harness as runtime
 
     data = state.get("runtime")
     actions = runtime_actions(data, status) if data else NEXT[status]
+    if status == "proposal":
+        returned = current_proposal_return(state)
+        if returned and returned.get("combined_spec_approval"):
+            return ["rebind_combined_proposal"]
     if status == "building_incomplete" and not state.get("tasks") and not state.get("evidence"):
         prior = state.get("runtime_history", [])
         if prior and prior[-1].get("return_stage") == "Building":
@@ -827,7 +841,12 @@ def proposal_review(plan_path, scope, evidence):
     if evidence:
         raw, _ = runtime.read_json(evidence)
         result = review.checked_review(raw, key)
-        write(path, result)
+        try:
+            existing = review.current_review(path, key)
+        except (SystemExit, ValueError, OSError, KeyError, TypeError):
+            existing = None
+        if existing != result:
+            write(path, {**result, "registered_at": runtime.now()})
     else:
         result = review.current_review(path, key)
     if result is None:
@@ -906,6 +925,130 @@ def approved_build_plan(plan_path, approval_path, *, completed=()):
     runtime.require(result and result["verdict"] == "PASS",
                     f'current Spec requires a passing Proposal review. Run proposal-review "{plan["path"]}"{suffix}')
     return unit, plan, approval, receipt, None
+
+
+def proposal_review_records(plan, approval):
+    """Find the registered independent reviews for the explicitly approved mode."""
+    import runtime_harness as runtime
+    import sdd_layout
+    import sdd_proposal_review as review
+    import sdd_unit_git as unit_git
+
+    unit = unit_git.plan_root(plan)
+    content = Path(plan).read_text(encoding="utf-8")
+    tasks, _ = sdd_layout.proposal_layout(plan, validate_task=verify_task_spec_layout)
+    layout = sdd_layout.batch_plan(content)
+    scopes = (list(layout["batches"]) if layout and approval["execution_mode"] == "auto"
+              else [runtime.execution_scope_id(approval)] if layout else [None])
+    for scope in scopes:
+        selected = {key: tasks[key] for key in layout["batches"][scope]["tasks"]} if layout else tasks
+        target, key, path = review.review_target(unit, plan, selected, scope)
+        yield scope, target, key, path
+
+
+def combined_return_approval(state, decision):
+    """Bind a single explicit user decision to a reviewed replacement draft before returning."""
+    import runtime_harness as runtime
+
+    request = decision.get("combined_spec_approval")
+    if request is None:
+        return None
+    runtime.require(decision.get("route") == "Proposal" and decision.get("decision_source") in {None, "user"},
+                    "combined Spec approval requires an explicit user-approved Proposal return")
+    runtime.require(isinstance(request, dict) and set(request) == {"draft_plan", "approval_receipt"},
+                    "combined_spec_approval requires draft_plan and approval_receipt")
+    completed = [runtime.execution_scope_id(run) for run in state.get("runtime_history", [])
+                 if "batch_completed_at" in run]
+    receipt_ref = runtime.objects(request["approval_receipt"], "combined Spec approval receipt")
+    runtime.require(set(receipt_ref) == {"path", "sha256"}, "combined approval receipt requires path and SHA-256")
+    runtime.verify_file(receipt_ref)
+    unit, plan, _, receipt, _ = approved_build_plan(
+        request["draft_plan"], receipt_ref["path"], completed=completed)
+    runtime.require(receipt["sha256"] == receipt_ref["sha256"],
+                    "combined Spec approval receipt fingerprint changed")
+    approval, _ = runtime.read_json(receipt["path"])
+    runtime.require(state.get("git") and unit == Path(state["git"]["unit_root"])
+                    and plan["path"] != state["refs"]["build_plan"]["path"],
+                    "combined Spec approval must identify a separate reviewed draft in the same functional unit")
+    runtime.require(approval.get("execution_mode") in {"auto", "manual"}
+                    and approval["user_message_ref"] == decision.get("user_message_ref")
+                    and runtime.timestamp(approval["approved_at"]) == runtime.timestamp(decision.get("decided_at")),
+                    "combined Spec approval must bind the same explicit user message, time and execution mode")
+    if state["status"] != "proposal":
+        used = runtime.archived_building_message_refs(state)
+        used.add(state["spec_approval"]["user_message_ref"])
+        for run in [*state.get("runtime_history", []), state.get("runtime")]:
+            if run:
+                used.update(runtime.runtime_message_refs(run))
+        runtime.require(approval["user_message_ref"] not in used,
+                        "combined Spec approval requires a fresh explicit user decision")
+    reviews = []
+    for scope, target, key, path in proposal_review_records(plan["path"], approval):
+        record, ref = runtime.read_json(str(path))
+        # Old review receipts predate the registration field. Their existing file time
+        # is the only available lower bound for the user's approval.
+        registered_at = (runtime.timestamp(record["registered_at"]) if "registered_at" in record
+                         else datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
+        runtime.require(registered_at <= runtime.timestamp(approval["approved_at"]),
+                        "combined Spec approval must follow the independent Proposal review registration")
+        reviews.append({"scope": scope, "target": target, "receipt": ref, "registered_at": registered_at.isoformat()})
+    return {"draft_plan": plan, "approval_receipt": receipt, "reviews": reviews}
+
+
+def combined_rebind_evidence(state, args, return_entry):
+    """Reuse one user message only for the exact pre-reviewed replacement approval."""
+    import runtime_harness as runtime
+    import sdd_layout
+    import sdd_proposal_review as review
+
+    if not return_entry or not args.evidence:
+        return False
+    decision = return_entry["decision"]
+    approval, receipt = runtime.read_json(args.evidence)
+    if approval.get("user_message_ref") != decision.get("user_message_ref"):
+        return False
+    proof = return_entry.get("combined_spec_approval")
+    runtime.require(proof, "fresh Spec approval requires a new user message unless a combined approval was registered")
+    runtime.verify_file(return_entry["receipt"])
+    original, _ = runtime.read_json(return_entry["receipt"]["path"])
+    runtime.require(original == decision and combined_return_approval(state, decision) == proof
+                    and receipt == proof["approval_receipt"],
+                    "combined Spec approval evidence differs from the archived user decision")
+    plan = evidence_record(args.build_plan)
+    runtime.require(plan["path"] == state["refs"]["build_plan"]["path"]
+                    and plan["sha256"] == proof["draft_plan"]["sha256"],
+                    "combined Spec approval requires the exact reviewed replacement Plan")
+    tasks, _ = sdd_layout.proposal_layout(plan["path"], validate_task=verify_task_spec_layout)
+    runtime.require(all(key in tasks and digest(tasks[key]["path"]) == sha
+                        for key, sha in approval["task_specs"].items()),
+                    "combined Spec approval requires the exact reviewed replacement Task MDs")
+
+    # The approved draft has been copied to its canonical path after archival.
+    # Only the path changes. Preserve the reviewer identity and link to the
+    # original receipt instead of requesting a second independent review.
+    sources = {entry["scope"]: entry for entry in proof["reviews"]}
+    transferred = []
+    for scope, target, key, path in proposal_review_records(plan["path"], approval):
+        source = sources[scope]
+        original_target = source["target"]
+        runtime.require(target["build_plan_sha256"] == original_target["build_plan_sha256"]
+                        and {task: value["sha256"] for task, value in target["tasks"].items()} ==
+                        {task: value["sha256"] for task, value in original_target["tasks"].items()},
+                        "combined Spec approval review content differs after draft relocation")
+        runtime.verify_file(source["receipt"])
+        old_result, _ = runtime.read_json(source["receipt"]["path"])
+        reviewed = review.checked_review(old_result, old_result["review_key"])
+        runtime.require(reviewed["verdict"] == "PASS", "combined Spec approval requires passing independent reviews")
+        current = review.current_review(path, key)
+        runtime.require(current is None or current["verdict"] == "PASS",
+                        "current Proposal review requires changes; cannot reuse the earlier draft review")
+        if current is None:
+            record = {**reviewed, "review_key": key, "registered_at": source["registered_at"],
+                      "transferred_from": source["receipt"]}
+            transferred.append((path, record))
+    for path, record in transferred:
+        write(path, record)
+    return True
 
 
 def verify_completed_plan(plan, completed, state):
@@ -1015,6 +1158,8 @@ def return_building_to_proposal(args, state, path):
     decision, receipt = runtime.read_json(args.evidence)
     unit_git.inside(receipt["path"], path.parent, "Building return decision", unit_paths=True)
     if decision.get("decision_source") == "proposal_authorization":
+        runtime.require("combined_spec_approval" not in decision,
+                        "combined Spec approval requires an explicit user-approved Proposal return")
         return automatic_building_repair(state, path, decision, receipt)
     approval = state["spec_approval"]
     ref = runtime.text(decision.get("user_message_ref"), "Building return user message reference")
@@ -1030,13 +1175,16 @@ def return_building_to_proposal(args, state, path):
     used.update(ref for run in state.get("runtime_history", []) for ref in runtime.runtime_message_refs(run))
     runtime.require(ref not in used and decided_at > runtime.timestamp(approval["approved_at"]),
                     "Building return requires a separate user decision after the current Spec approval")
+    combined = combined_return_approval(state, decision)
     cycle_id = "building-return-" + receipt["sha256"][:20]
     runtime.require(all(entry["run_id"] != cycle_id for entry in state.get("building_history", [])),
                     "Building return archive already exists in state")
     previous = {"decision": decision, "receipt": receipt, "status": state["status"],
                 "code_commit": unit_git.head(Path(state["git"]["worktree"]))}
+    if combined is not None:
+        previous["combined_spec_approval"] = combined
     archive_building_cycle(path.parent, state, cycle_id, to_proposal=True, building_return=previous)
-    state.update(status="proposal", phase="proposal", next_allowed_actions=NEXT["proposal"])
+    state.update(status="proposal", phase="proposal", next_allowed_actions=controller_actions(state, "proposal"))
 
 
 def rebind_proposal(args, state, state_path):
@@ -1055,6 +1203,8 @@ def rebind_proposal(args, state, state_path):
     binding = state.get("git")
     completed = [run for run in prior_runs if "batch_completed_at" in run]
     reuse = not args.evidence
+    return_entry = current_proposal_return(state)
+    combined = combined_rebind_evidence(state, args, return_entry)
     if reuse:
         runtime.require(sdd_auto.is_auto(state) and not building_return and prior_runs
                         and prior_runs[-1].get("batch_completed_at"),
@@ -1101,8 +1251,14 @@ def rebind_proposal(args, state, state_path):
             prior_refs.add(decision["user_message_ref"])
         prior_refs.update(audit["acceptance"]["user_message_ref"]
                           for run in completed for audit in run["audits"].values())
-        runtime.require(ref not in prior_refs and runtime.timestamp(approval.get("approved_at")) > runtime.timestamp(eligible_at),
-                        "fresh Spec approval must be newer than the previous approval or Runtime return and use a new user message")
+        if combined:
+            runtime.require(ref == return_entry["decision"]["user_message_ref"]
+                            and runtime.timestamp(approval["approved_at"]) ==
+                            runtime.timestamp(return_entry["decision"]["decided_at"]),
+                            "combined Spec approval must use the original joint user decision")
+        else:
+            runtime.require(ref not in prior_refs and runtime.timestamp(approval.get("approved_at")) > runtime.timestamp(eligible_at),
+                            "fresh Spec approval must be newer than the previous approval or Runtime return and use a new user message")
     worktree = Path(binding["worktree"])
     baseline = unit_git.head(worktree)
     runtime.require(baseline, "Proposal rebind requires a committed Building Git baseline")
@@ -1296,6 +1452,14 @@ def _main(args, path):
             state["next_allowed_actions"] = controller_actions(state, current)
             print(json.dumps(state, ensure_ascii=True, indent=2))
             return
+        if args.action == "allowed" and (args.allowed_action or args.value) == "rebind_combined_proposal":
+            if "rebind_combined_proposal" not in controller_actions(state, current):
+                raise SystemExit("action not allowed: rebind_combined_proposal")
+            proof = current_proposal_return(state)["combined_spec_approval"]
+            print(json.dumps({"allowed": True, "action": "rebind_combined_proposal", "state": current,
+                              "draft_plan": proof["draft_plan"]["path"],
+                              "approval_receipt": proof["approval_receipt"]["path"]}, ensure_ascii=False))
+            return
         if args.action == "allowed" and (args.allowed_action or args.value) == "rebind_authorized_node":
             if "rebind_authorized_node" not in controller_actions(state, current):
                 raise SystemExit("action not allowed: rebind_authorized_node")
@@ -1352,12 +1516,22 @@ def _main(args, path):
     if args.action.startswith("runtime-"):
         import runtime_harness
 
+        combined = None
+        if args.action == "runtime-return" and args.evidence:
+            try:
+                decision, _ = runtime_harness.read_json(args.evidence)
+                combined = combined_return_approval(state, decision)
+            except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+                raise SystemExit(f"invalid combined Proposal approval: {exc}") from None
+
         def save_runtime(event):
             data = state["runtime"]
             target = runtime_harness.project(data)
             state.update(status=target, phase=_phase(target, runtime=True))
             data["status"] = target
             if data.get("return_stage") in {"Building", "Proposal"}:
+                if combined is not None:
+                    data["return_decisions"][-1]["combined_spec_approval"] = combined
                 archive_building_cycle(root, state, data["contract"]["run_id"],
                                        to_proposal=data["return_stage"] == "Proposal")
                 state.setdefault("runtime_history", []).append(state.pop("runtime"))
