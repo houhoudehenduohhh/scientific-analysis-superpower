@@ -5,7 +5,7 @@ import json
 import pytest
 
 from test_build_batches import BatchedScenario, now
-from test_proposal_paths import proposal_review, replace
+from test_proposal_paths import proposal_review, replace, upgrade_draft_flowchart
 from test_unit_git import git, hash_file
 
 
@@ -42,6 +42,7 @@ def test_auto_proposal_requires_complete_reviews_and_immutable_full_authorizatio
     # Review before choosing mode or filling the approval metadata.
     replace(case.plan, "decision: approved", "decision: pending")
     replace(case.tasks["T01"], "approval_status: approved", "approval_status: pending")
+    upgrade_draft_flowchart(case.plan)
     keys = {scope: review_pass(case.plan, scope, tmp_path / ".tmp")
             for scope in ("B01", "B02")}
     replace(case.plan, "decision: pending",
@@ -279,6 +280,9 @@ def test_joint_return_and_rebind_reuses_one_reviewed_user_approval(tmp_path, ret
     for task_id, path in case.tasks.items():
         candidate_tasks[task_id] = case.file(draft / path.relative_to(case.plan.parent),
                                             path.read_text(encoding="utf-8"))
+    replace(candidate, "decision: approved", "decision: pending")
+    upgrade_draft_flowchart(candidate)
+    replace(candidate, "decision: pending", "decision: approved")
     task_ids = list(candidate_tasks) if mode == "auto" else ["T01"]
     approval = {"build_plan_sha256": hash_file(candidate), "execution_mode": mode, "batch_id": "B01",
                 "task_specs": {key: hash_file(candidate_tasks[key]) for key in task_ids},

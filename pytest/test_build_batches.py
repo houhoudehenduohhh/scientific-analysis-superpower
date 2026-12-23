@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from test_proposal_paths import AUDIT_ROW, ENTRY, OUTPUT, proposal_review, replace, write_proposal
+from test_proposal_paths import AUDIT_ROW, ENTRY, OUTPUT, proposal_review, replace, seed_legacy_review, write_proposal
 from test_runtime_harness import AUDIT_TEMPLATE, Scenario, TEMPLATES, fingerprint
 from test_unit_git import git, state_path
 
@@ -303,6 +303,8 @@ def test_early_finish_cancels_later_batch_and_releases_worktree(tmp_path):
 @pytest.mark.parametrize("shared_entry", [False, True], ids=["separate-entries", "explicit-shared-entry"])
 def test_two_batches_use_separate_gates_and_finalize_all_accepted_results(tmp_path, shared_entry):
     case = BatchedScenario(tmp_path, shared_entry=shared_entry)
+    for scope in ("B01", "B02"):
+        seed_legacy_review(case.plan, scope)
     first_review = json.loads(proposal_review(case.plan, "B01").stdout)
     later_review = json.loads(proposal_review(case.plan, "B02").stdout)
     assert list(first_review["target"]["tasks"]) == ["T01"]

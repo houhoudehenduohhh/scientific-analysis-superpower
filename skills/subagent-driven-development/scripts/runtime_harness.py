@@ -1,6 +1,7 @@
 """Runtime commands for the SDD Harness. Execute only the approved local argv."""
 
 import ctypes
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -570,12 +571,66 @@ def verify_python_environment(state, worktree, binding):
     return actual
 
 
-def verify_untracked_code(root, allowed_files, python_environment=None):
+def abandoned_roots(state, root):
+    if state is None:
+        return []
+    from sdd_build_parallel import verify_abandoned_worktrees
+    import sdd_unit_git as unit_git
+
+    def scoped_archives(owner, workspace):
+        archives = verify_abandoned_worktrees(owner, root)
+        prefix = workspace / "building" / "parallel-abandoned"
+        require(all(path.is_relative_to(prefix) for path in archives),
+                "abandoned worktree archive belongs to a different Proposal")
+        return archives
+
+    try:
+        current = unit_git.state_path(root, state["refs"]["build_plan"]["path"])
+        archives = scoped_archives(state, current.parent)
+        for ledger in sorted((root / ".tmp" / "sdd").glob("*/state.json")):
+            if ledger == current:
+                continue
+            require(ledger.is_file() and ledger.resolve() == ledger,
+                    f"cannot verify prior Proposal ledger: {ledger}")
+            unit_git.reject_hardlink(ledger)
+            previous, _ = read_json(str(ledger))
+            if previous.get("status") != "runtime_finished":
+                continue
+            prior = scoped_archives(previous, ledger.parent)
+            if prior:
+                require(previous.get("phase") == "runtime_finish"
+                        and unit_git.verify_binding(previous, ledger) == root,
+                        "abandoned worktree archive has an invalid finished Proposal binding")
+                archives.extend(prior)
+        require(len(set(archives)) == len(archives), "ambiguous abandoned worktree archive ownership")
+        return archives
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def verify_archive_bindings(archives, paths):
+    for value in paths:
+        path = Path(value)
+        require(not any(path.is_relative_to(archive) or path.resolve().is_relative_to(archive)
+                        for archive in archives),
+                f"abandoned worktree cannot be used as Runtime input or code: {path}")
+
+
+def verify_untracked_code(root, allowed_files, python_environment=None, *, state=None, extra_bindings=()):
     environment_directory = Path(python_environment["path"]) if python_environment else None
     approved = {Path(record["path"]) for record in allowed_files}
+    archives = abandoned_roots(state, root)
+    verify_archive_bindings(archives, [*approved, *(record["path"] for record in extra_bindings),
+                                        *([environment_directory] if environment_directory else [])])
     for value in git(root, "ls-files", "-z", "--others").split("\0"):
         if value:
             path = root / value
+            if any(path.is_relative_to(archive) for archive in archives):
+                continue
+            # Git may represent a nested checkout by a directory sentinel.
+            git_marker = path / ".git"
+            require(not (path.is_dir() and (git_marker.exists() or git_marker.is_symlink())),
+                    f"unregistered nested Git checkout in Runtime worktree: {path}")
             if environment_directory is not None and path.is_relative_to(environment_directory):
                 continue
             link = path.is_symlink() or (os.name == "nt" and getattr(path, "is_junction", lambda: False)())
@@ -716,9 +771,13 @@ def configuration_only_repair(state, contract, root, *, report_metadata=None, pa
 
 def verified_contract(contract, state, *, previous_nodes=None, previous_steps=None):
     matches(contract.get("run_id"), ID, "run ID")
+    if "max_parallel_steps" in contract:
+        limit = contract["max_parallel_steps"]
+        require(type(limit) is int and limit > 0, "max_parallel_steps requires a positive integer")
     root = Path(text(contract.get("code_root"), "code_root")).resolve(strict=True)
     if state.get("git"):
         require(root == Path(state["git"]["worktree"]), "Runtime code_root differs from the functional-unit worktree")
+    archives = abandoned_roots(state, root)
     commit = matches(contract.get("code_commit"), r"[0-9a-f]{40}|[0-9a-f]{64}", "audited HEAD")
     verify_code(root, commit)
     require(contract.get("build_plan_sha256") == state["refs"]["build_plan"]["sha256"],
@@ -730,7 +789,8 @@ def verified_contract(contract, state, *, previous_nodes=None, previous_steps=No
     inputs = objects(contract.get("inputs"), "inputs")
     for key, entry in inputs.items():
         matches(key, ID, "input ID")
-        file_binding(root, entry)
+        binding = file_binding(root, entry)
+        verify_archive_bindings(archives, [binding["path"]])
         text(entry.get("identity"), f"input {key} identity")
         text(entry.get("qualification"), f"input {key} qualification")
     nodes = objects(contract.get("nodes"), "nodes", nonempty=True)
@@ -747,6 +807,11 @@ def verified_contract(contract, state, *, previous_nodes=None, previous_steps=No
     node_order = graph_order(nodes, "node", previous=previous_nodes or ())
     step_order = graph_order(steps, "step", previous=previous_steps or ())
     plan = Path(state["refs"]["build_plan"]["path"]).read_text(encoding="utf-8")
+    import sdd_layout
+
+    if sdd_layout.path_schema(plan) == 2:
+        require("max_parallel_steps" in contract,
+                "path_schema: 2 requires explicit max_parallel_steps in Runtime contract")
     markdown_field(plan, "decision", "approved")
     tracked_paths = git(root, "ls-tree", "-r", "-z", "--name-only", commit).split("\0")
     tracked = {root / path for path in tracked_paths if path}
@@ -770,7 +835,8 @@ def verified_contract(contract, state, *, previous_nodes=None, previous_steps=No
         for output in names(step.get("outputs"), "step outputs", nonempty=True):
             output_name(output)
         if step.get("config") is not None:
-            file_binding(root, step["config"])
+            binding = file_binding(root, step["config"])
+            verify_archive_bindings(archives, [binding["path"]])
         command = step.get("command")
         require(isinstance(command, list) and command and all(isinstance(arg, str) and arg for arg in command),
                 f"invalid command argv for {name}")
@@ -783,6 +849,8 @@ def verified_contract(contract, state, *, previous_nodes=None, previous_steps=No
             require(not re.fullmatch(r"\{(?:config\}|(?:input|output|output-dir|upstream|code):.*\})", arg)
                     or arg in available, f"unapproved argument reference {arg}")
         code_files[name] = command_files(root, step, available, tracked)
+        verify_archive_bindings(archives, [executables[name]["path"],
+                                            *(binding["path"] for binding in code_files[name].values())])
         require(all("{output:" + out + "}" in command
                     or "{output-dir:" + "/".join(output_name(out).parts[:2]) + "}" in command
                     for out in step["outputs"]),
@@ -790,6 +858,7 @@ def verified_contract(contract, state, *, previous_nodes=None, previous_steps=No
         require(all("{input:" + source + "}" in command for source in step["inputs"]),
                 f"command for {name} must receive every approved input path")
         resources = objects(step.get("resources"), "step resources")
+        names(resources.get("mutex", []), "Runtime resource mutexes")
         timeout = resources.get("timeout_seconds")
         require(type(timeout) is int and timeout > 0, f"positive timeout_seconds required for {name}")
         environment = step_environment(step, code_files[name])
@@ -856,10 +925,36 @@ def review_route(data, verdict):
             "failing review or audit requires an explicit return route")
 
 
-def distinct_file(record, others, label):
+def distinct_file(record, others, label, *, equal_content_paths=()):
     path = Path(record["path"])
-    require(all(record["sha256"] != other["sha256"] and (not Path(other["path"]).exists()
-                or not path.samefile(other["path"])) for other in others), f"{label} evidence must be independent")
+    require(all((record["sha256"] != other["sha256"]
+                 or (record["path"] in equal_content_paths and other["path"] in equal_content_paths))
+                and (not Path(other["path"]).exists() or not path.samefile(other["path"]))
+                for other in others), f"{label} evidence must be independent")
+
+
+def parallel_test_log_paths(task):
+    """Only independently bound test-log files may legitimately have equal bytes."""
+    if not task.get("parallel_base"):
+        return set()
+    paths = set()
+    log_groups = [(item.get("test_refs", []), item.get("implementation"))
+                  for item in task.get("assignments", {}).values()]
+    history = task.get("integrated_review_history", [])
+    if history:
+        log_groups.extend((prior["tests"], prior["review"]) for prior in history)
+    else:
+        log_groups.append((task.get("integrated_tests", []), task.get("integrated_review")))
+    for records, receipt in log_groups:
+        if not records:
+            continue
+        verify_file(receipt)
+        declared, _ = read_json(receipt["path"])
+        bindings = {(test["log"]["path"], test["log"]["sha256"]) for test in declared["tests"]}
+        require(bindings == {(record["path"], record["sha256"]) for record in records},
+                "parallel Task test log receipt bindings changed")
+        paths.update(record["path"] for record in records)
+    return paths
 
 
 def verify_review(record):
@@ -1198,6 +1293,13 @@ def record_building_gate(state, root, evidence_path, verify_report_layout, *, ev
                                         task_specs)
     files = [receipt, fingerprint(ledger), final_review]
     role_records = [*audit, final_review]
+    overall_repair = state.get("parallel_building", {}).get("overall_repair")
+    if overall_repair:
+        for record in (overall_repair["request"], overall_repair["review"]):
+            distinct_file(record, role_records, "overall Building Review repair")
+            role_records.append(record)
+            files.append(record)
+    test_log_paths = set().union(*(parallel_test_log_paths(info) for info in state["tasks"].values()))
     task_bases = []
     for task, info in state["tasks"].items():
         approval = tasks[task]
@@ -1218,6 +1320,10 @@ def record_building_gate(state, root, evidence_path, verify_report_layout, *, ev
         require(base != head, f"Building task {task} requires a committed change")
         git(root, "merge-base", "--is-ancestor", base, head)
         git(root, "merge-base", "--is-ancestor", head, commit)
+        if info.get("parallel_base"):
+            import sdd_build_parallel
+
+            sdd_build_parallel.verify_task_gate(state, task, info, root, base, head)
         implementation = Path(chain["implementation"][0]["path"]).read_text(encoding="utf-8")
         review = Path(chain["review"][0]["path"]).read_text(encoding="utf-8")
         task_binding = r"(?<![\w-])" + re.escape(task) + r"(?![\w-])"
@@ -1251,7 +1357,7 @@ def record_building_gate(state, root, evidence_path, verify_report_layout, *, ev
             task_records.append(fingerprint(human_report))
         repair_records = [record for repair in rounds for role in ("findings", "implementation") for record in repair[role]]
         for record in [*chain["implementation"], *repair_records, *chain["review"], *task_records]:
-            distinct_file(record, role_records, f"Building task {task}")
+            distinct_file(record, role_records, f"Building task {task}", equal_content_paths=test_log_paths)
             role_records.append(record)
             files.append(record)
     for record in files:
@@ -1270,9 +1376,53 @@ def record_building_gate(state, root, evidence_path, verify_report_layout, *, ev
     }
 
 
+def active_steps(data):
+    return {name for name, attempts in data["steps"].items() if attempts and "facts" not in attempts[-1]}
+
+
+def runtime_capacity_available(data):
+    limit = data["contract"].get("max_parallel_steps")
+    return limit is None or len(active_steps(data)) < limit
+
+
+def resource_mutexes(step):
+    return set(step.get("resources", {}).get("mutex", []))
+
+
+def conflicting_runtime_resources(data, name):
+    resources = resource_mutexes(data["contract"]["steps"][name])
+    return {active for active in active_steps(data)
+            if active != name and resources.intersection(resource_mutexes(data["contract"]["steps"][active]))}
+
+
+def require_launcher_lock(handle):
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit("Runtime attempt launcher is still active") from None
+
+
+@contextmanager
+def launcher_lease(path):
+    # Independent lease: the ledger lock can be released while execution is
+    # active without making an interruption claim against a live launcher legal.
+    with path.open("xb+") as handle:
+        handle.write(b"0")
+        handle.flush()
+        require_launcher_lock(handle)
+        yield os.fstat(handle.fileno())
+
+
 class Runtime:
-    def __init__(self, state, save, verify_report_layout, *, state_path=None):
+    def __init__(self, state, save, verify_report_layout, *, state_path=None, run_unlocked=None):
         self.state = state
+        self.run_unlocked = run_unlocked
         self.state_path = Path(state_path).resolve() if state_path is not None else None
         self.worktree = Path(state["git"]["worktree"]) if state.get("git") else None
         self.save = save
@@ -1456,7 +1606,8 @@ class Runtime:
                 "new Runtime cycle requires a fresh run_id")
         configuration_only_repair(self.state, contract, root)
         for name, executable in executables.items():
-            verify_untracked_code(root, [*code_files[name].values(), executable], contract.get("python_environment"))
+            verify_untracked_code(root, [*code_files[name].values(), executable], contract.get("python_environment"),
+                                  state=self.state)
         for name, step in contract["steps"].items():
             if not step.get("credentials"):
                 continue
@@ -1791,6 +1942,11 @@ class Runtime:
         name = args.value
         step = self.checked_step(name)
         actor = text(args.actor, "executor --actor")
+        require(name not in active_steps(self.data),
+                "previous Runtime attempt still running or interrupted without disposition")
+        require(runtime_capacity_available(self.data), "Runtime parallel step limit reached")
+        require(not conflicting_runtime_resources(self.data, name),
+                "Runtime resource mutex conflicts with an active attempt")
         reopen = self.data["reopen"].get(name)
         permission = step_permission(self.data, name)
         require(permission, f"Runtime step {name} not authorized")
@@ -1816,6 +1972,10 @@ class Runtime:
                 verify_review(attempts[-1]["review"])
         else:
             retry = self.retry_binding(args, attempts)
+        require(not any(runs and effective_review(runs[-1]).get("verdict") in FAIL
+                        and effective_review(runs[-1]).get("route") in {"Building", "Proposal", "Decision"}
+                        for runs in self.data["steps"].values()),
+                "Runtime requires upstream repair or user decision before new attempts")
         verify_code(self.root, self.contract["code_commit"])
         executable = self.data["executables"][name]
         verify_file(executable)
@@ -1825,10 +1985,13 @@ class Runtime:
         python_environment = None
         if "python_environment" in self.contract:
             python_environment = verify_python_environment(self.state, self.root, self.contract["python_environment"])
-        verify_untracked_code(self.root, [*code_files.values(), executable], python_environment)
         inputs = {key: {**self.contract["inputs"][key], **file_binding(self.root, self.contract["inputs"][key])}
                   for key in step["inputs"]}
         config = file_binding(self.root, step["config"]) if step.get("config") is not None else None
+        input_bindings = [*inputs.values(), *([config] if config else []),
+                          *(item for source in dependencies.values() for item in source["outputs"].values())]
+        verify_untracked_code(self.root, [*code_files.values(), executable], python_environment,
+                              state=self.state, extra_bindings=input_bindings)
         number = len(attempts) + 1
         tag = f"r{number:02d}"
         log_name = f"scripts/logs/runtime/{self.run_id}/{name}/{tag}"
@@ -1887,46 +2050,88 @@ class Runtime:
         log_dir.mkdir(parents=True, exist_ok=False)
         for target in destinations.values():
             target.parent.mkdir(parents=True, exist_ok=True)
-        attempt = {"start": start}
-        attempts.append(attempt)
-        self.data["reopen"].pop(name, None)
-        self.save("runtime-run-start")
-        stdout = log_dir / "stdout.log"
-        stderr = log_dir / "stderr.log"
-        tick = time.monotonic()
-        with stdout.open("xb") as out, stderr.open("xb") as err:
-            if credentials:
-                notice = ("Process output omitted for credentialed step (" + ", ".join(sorted(credentials)) + ")\n")
-                for log in (out, err):
-                    log.write(notice.encode("ascii"))
-            code, error = execute_step(command, self.root, step["resources"]["timeout_seconds"],
-                                       environment, secrets, out, err)
-        evidence_errors = []
-        try:
-            verify_code(self.root, start["code_commit"])
-            if python_environment:
-                verify_python_environment(self.state, self.root, python_environment)
-            verify_untracked_code(self.root, [*code_files.values(), executable], python_environment)
-            for binding in [executable, *code_files.values(), *([config] if config else []), *inputs.values(),
-                            *(item for source in dependencies.values() for item in source["outputs"].values())]:
-                verify_file(binding)
-        except (SystemExit, OSError, ValueError, subprocess.CalledProcessError) as exc:
-            evidence_errors.append(str(exc))
-        outputs = {}
-        for key, target in destinations.items():
+        lease = log_dir / ".launcher.lock"
+        start["launcher_lease"] = str(lease)
+        start["launcher_pid"] = os.getpid()
+        with launcher_lease(lease) as identity:
+            start["launcher_identity"] = {"device": identity.st_dev, "inode": identity.st_ino}
+            attempt = {"start": start}
+            attempts.append(attempt)
+            self.data["reopen"].pop(name, None)
+            self.save("runtime-run-start")
+            stdout = log_dir / "stdout.log"
+            stderr = log_dir / "stderr.log"
+
+            def execute():
+                tick = time.monotonic()
+                with stdout.open("xb") as out, stderr.open("xb") as err:
+                    if credentials:
+                        notice = ("Process output omitted for credentialed step (" + ", ".join(sorted(credentials)) + ")\n")
+                        for log in (out, err):
+                            log.write(notice.encode("ascii"))
+                    code, error = execute_step(command, self.root, step["resources"]["timeout_seconds"],
+                                               environment, secrets, out, err)
+                return code, error, now(), round(time.monotonic() - tick, 6)
+
+            if self.run_unlocked is None:
+                code, error, finished_at, elapsed = execute()
+            else:
+                execution, fresh_state = self.run_unlocked(execute)
+                code, error, finished_at, elapsed = execution
+                attempt = self.refresh_attempt(fresh_state, start)
+            evidence_errors = []
             try:
-                if target.is_file() and target.resolve() == target:
-                    outputs[key] = fingerprint(target)
-            except OSError as exc:
+                verify_code(self.root, start["code_commit"])
+                if python_environment:
+                    verify_python_environment(self.state, self.root, python_environment)
+                verify_untracked_code(self.root, [*code_files.values(), executable], python_environment,
+                                      state=self.state, extra_bindings=input_bindings)
+                task = self.state["tasks"][start["task_id"]]
+                require(task["task_spec_sha256"] == start["task_spec_sha256"],
+                        "Runtime Task MD binding changed during execution")
+                for binding in [executable, self.data["contract_ref"], self.data["building_audit"]["receipt"],
+                                self.data["building_audit"]["report"], start["authorization"],
+                                *self.state["refs"].values(),
+                                {"path": task["task_spec_path"], "sha256": start["task_spec_sha256"]},
+                                *code_files.values(), *([config] if config else []), *inputs.values(),
+                                *(item for source in dependencies.values() for item in source["outputs"].values())]:
+                    verify_file(binding)
+                for node, binding in upstream_nodes.items():
+                    require(self.accepted_node(node) == binding, "Runtime upstream node acceptance changed during execution")
+            except (SystemExit, OSError, ValueError, subprocess.CalledProcessError) as exc:
                 evidence_errors.append(str(exc))
-        facts = {
-            **start, "finished_at": now(), "elapsed_seconds": round(time.monotonic() - tick, 6),
-            "exit_code": code, "failure": error, "evidence_errors": evidence_errors, "outputs": outputs,
-            "all_outputs_present": outputs.keys() == destinations.keys(),
-            "logs": {"stdout": fingerprint(stdout), "stderr": fingerprint(stderr)},
-            "unmeasured_resources": ["CPU", "memory", "scheduler quotas"],
-        }
-        return self.finish_attempt(attempt, facts)
+            outputs = {}
+            for key, target in destinations.items():
+                try:
+                    if target.is_file() and target.resolve() == target:
+                        outputs[key] = fingerprint(target)
+                except OSError as exc:
+                    evidence_errors.append(str(exc))
+            facts = {
+                **start, "finished_at": finished_at, "elapsed_seconds": elapsed,
+                "exit_code": code, "failure": error, "evidence_errors": evidence_errors, "outputs": outputs,
+                "all_outputs_present": outputs.keys() == destinations.keys(),
+                "logs": {"stdout": fingerprint(stdout), "stderr": fingerprint(stderr)},
+                "unmeasured_resources": ["CPU", "memory", "scheduler quotas"],
+            }
+            return self.finish_attempt(attempt, facts)
+
+    def refresh_attempt(self, fresh, start):
+        data = fresh.get("runtime")
+        require(data and data["contract"] == self.contract and data["contract_ref"] == self.data["contract_ref"]
+                and data["building_audit"] == self.data["building_audit"]
+                and not data.get("return_stage") and not data.get("early_finish"),
+                "Runtime run binding changed during execution")
+        for key in ("refs", "git", "spec_approval", "tasks", "building_gate", "runtime_history", "building_history"):
+            require(fresh.get(key) == self.state.get(key), f"Runtime {key} binding changed during execution")
+        attempts = data["steps"][start["step_id"]]
+        require(len(attempts) == start["attempt"] and attempts[-1].get("start") == start
+                and "facts" not in attempts[-1], "Runtime attempt changed during execution")
+        self.state.clear()
+        self.state.update(fresh)
+        self.data = self.state["runtime"]
+        self.scopes.clear()
+        return self.data["steps"][start["step_id"]][-1]
 
     def finish_attempt(self, attempt, facts, *, interrupted=False):
         facts["step_run_hash"] = digest_value(facts)
@@ -1958,6 +2163,16 @@ class Runtime:
         require(observed_at > timestamp(start["started_at"]), "interruption observation must follow attempt start")
         tag = f"r{start['attempt']:02d}"
         log_dir = inside(self.root, f"scripts/logs/runtime/{self.run_id}/{name}/{tag}", "scripts/logs/runtime")
+        if start.get("launcher_lease"):
+            lease = canonically_inside(log_dir / ".launcher.lock", log_dir)
+            require(str(lease) == start["launcher_lease"] and lease.is_file(),
+                    "Runtime launcher lease binding changed")
+            with lease.open("rb+") as handle:
+                identity = os.fstat(handle.fileno())
+                require(start.get("launcher_identity") in
+                        (None, {"device": identity.st_dev, "inode": identity.st_ino}),
+                        "Runtime launcher lease file changed")
+                require_launcher_lock(handle)
         logs = {channel: fingerprint(log_dir / (channel + ".log"))
                 for channel in ("stdout", "stderr") if (log_dir / (channel + ".log")).is_file()}
         outputs = {key: fingerprint(Path(value)) for key, value in start["output_destinations"].items()
@@ -2077,6 +2292,7 @@ class Runtime:
         from sdd_layout import batch_plan
 
         require(not args.value and not args.artifact, "runtime-close-scope takes only --evidence")
+        require(not active_steps(self.data), "cannot close scope while a Runtime attempt is active")
         decision, receipt = self.read_attachment(args.evidence)
         require(decision.get("contract_sha256") == self.data["contract_ref"]["sha256"],
                 "early finish must bind the current Runtime contract")
@@ -2444,6 +2660,9 @@ class Runtime:
         recover_loss = bool(self.requested_losses)
         require(recover_loss or selected == immediate, "repair steps exceed the Runtime Audit scope")
         affected, invalidated = self.invalidation_closure(selected)
+        require(not any(step in affected or self.steps[step]["node"] in invalidated
+                        for step in active_steps(self.data)),
+                "cannot invalidate Runtime scope while a Runtime attempt is active")
         audits = self.data["audits"]
         if recover_loss:
             require(all(audit.get("acceptance") or scope in invalidated for scope, audit in audits.items()),
@@ -2590,6 +2809,8 @@ class Runtime:
         decision, receipt = self.read_attachment(args.evidence)
         route = decision.get("route")
         require(route in ROUTES, "invalid return route")
+        if route != "Runtime":
+            require(not active_steps(self.data), "cannot return while a Runtime attempt is active")
         require(not self.data.get("early_finish") or route != "Runtime",
                 "early finish locks Runtime execution; return to Building or Proposal to change scope")
         text(decision.get("reason"), "return reason")
@@ -2769,13 +2990,13 @@ class Runtime:
         return {"status": "runtime_finished", "report": self.data["finish"], **result}
 
     def status(self):
-        return {**self.data, "status": project(self.data)}
+        return {**self.data, "status": project(self.data), "parallel_actions": parallel_actions(self.data)}
 
 
-def dispatch(args, state, save, verify_report_layout, *, state_path=None):
+def dispatch(args, state, save, verify_report_layout, *, state_path=None, run_unlocked=None):
     import sdd_auto
 
-    runtime = Runtime(state, save, verify_report_layout, state_path=state_path)
+    runtime = Runtime(state, save, verify_report_layout, state_path=state_path, run_unlocked=run_unlocked)
     try:
         if args.action != "runtime-status" and sdd_auto.is_auto(state):
             sdd_auto.require_authorization(state)
@@ -2812,7 +3033,8 @@ def dispatch(args, state, save, verify_report_layout, *, state_path=None):
         pending = {name for name, audit in runtime.data["audits"].items() if name != "final_chain" and not audit.get("acceptance")}
         if pending:
             accepted_scope = runtime.data["audits"].get(args.value, {}).get("acceptance")
-            require(args.action in {"runtime-status", "runtime-scope"} or
+            require(args.action in {"runtime-status", "runtime-scope", "runtime-review",
+                                    "runtime-review-recovered", "runtime-interrupt"} or
                     (args.action in {"runtime-accept", "runtime-return"} and args.value in pending) or
                     (args.action == "runtime-return" and accepted_scope),
                     "formal Runtime Audit is at its Runtime Audit gate; user decision required")
@@ -2844,6 +3066,62 @@ def delivery_nodes(data):
     return [node for node in data["node_order"] if node not in cancelled]
 
 
+def parallel_actions(data):
+    """Project independent ready, active and reviewable work from the approved DAG."""
+    attempts = data["steps"]
+    steps = data["contract"]["steps"]
+    nodes = data["contract"]["nodes"]
+    active = active_steps(data)
+    passed = {name for name, runs in attempts.items() if runs and name not in data["reopen"]
+              and effective_review(runs[-1]).get("verdict") == "PASS"}
+    reviews = {name for name, runs in attempts.items() if runs and "facts" in runs[-1]
+               and "review" not in runs[-1]}
+    accepted = {name for name, audit in data["audits"].items() if audit.get("acceptance")}
+    pending = any(name != "final_chain" and not audit.get("acceptance")
+                  for name, audit in data["audits"].items())
+    held = any(runs and effective_review(runs[-1]).get("verdict") in FAIL
+               and effective_review(runs[-1]).get("route") in {"Building", "Proposal", "Decision"}
+               for runs in attempts.values())
+    closed = data.get("return_stage") or data.get("early_finish") or data.get("finish")
+    ready, retries = [], []
+    if not (pending or held or closed) and runtime_capacity_available(data):
+        for name in data["step_order"]:
+            step = steps[name]
+            if (name in passed or name in active or name in reviews or step["node"] in data["audits"]
+                    or not permission_is_current(step_permission(data, name), data["reopen"].get(name))
+                    or not set(step["needs"]).intersection(steps) <= passed
+                    or not set(nodes[step["node"]]["needs"]).intersection(nodes) <= accepted
+                    or conflicting_runtime_resources(data, name)):
+                continue
+            if name in data["reopen"] or not attempts[name]:
+                ready.append(name)
+            elif (len(attempts[name]) <= 5 and not attempts[name][-1].get("recovery_review")
+                  and effective_review(attempts[name][-1]).get("route") == "Runtime"):
+                retries.append(name)
+    cancelled = set(data.get("early_finish", {}).get("decision", {}).get("cancelled_steps", []))
+    ready_nodes = [name for name in delivery_nodes(data) if name not in data["audits"]
+                   and all(step in passed or step in cancelled for step, spec in steps.items() if spec["node"] == name)]
+    order = data["step_order"]
+    limit = data["contract"].get("max_parallel_steps")
+    available = None if limit is None else max(0, limit - len(active))
+    reserved = {resource for name in active for resource in resource_mutexes(steps[name])}
+    dispatchable = []
+    candidates = set(ready) | set(retries)
+    for name in order:
+        if name not in candidates:
+            continue
+        if available is not None and len(dispatchable) >= available:
+            break
+        resources = resource_mutexes(steps[name])
+        if not reserved.intersection(resources):
+            dispatchable.append(name)
+            reserved.update(resources)
+    return {"ready_steps": ready, "active_steps": [name for name in order if name in active],
+            "review_steps": [name for name in order if name in reviews],
+            "retry_steps": retries, "ready_nodes": ready_nodes if not pending else [],
+            "dispatchable_steps": dispatchable, "available_slots": available}
+
+
 def project(data):
     """Project the next coordinator stage from the independent step and audit records."""
     if data.get("finish"):
@@ -2868,10 +3146,12 @@ def project(data):
                                        for step, spec in contract["steps"].items() if spec["node"] == node)
            for node in nodes):
         return "milestone_audit_pending"
-    if any(runs and "review" not in runs[-1] for runs in attempts.values()):
+    if any(runs and "facts" in runs[-1] and "review" not in runs[-1] for runs in attempts.values()):
         return "runtime_step_review_pending"
-    if any(runs and effective_review(runs[-1])["verdict"] != "PASS" for runs in attempts.values()):
+    if any(runs and effective_review(runs[-1]).get("verdict") in FAIL for runs in attempts.values()):
         return "runtime_fix_pending"
+    if active_steps(data):
+        return "runtime_step_pending"
     authorized = {step for step in attempts if permission_is_current(step_permission(data, step), data["reopen"].get(step))}
     if not any(step in authorized and step not in passed for step in attempts):
         return "runtime_authorization_pending"

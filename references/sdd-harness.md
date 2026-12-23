@@ -1,6 +1,6 @@
 # SDD Harness
 
-SDD 的提示词负责说明任务，Harness 负责允许或阻止状态转移。每个 Build Plan 的临时区保存一个 `state.json`。协调者派发 Agent 前后都通过 `sdd-harness.py` 检查状态。
+SDD 的提示词负责说明任务，Harness 负责允许或阻止状态转移。每个 Build Plan 的临时区保存一个 `state.json`。协调者派发 Agent 前后都通过 `sdd-harness.py` 检查状态。 主状态保存 Proposal 阶段，任务与步骤的并行状态分别在 Building、Runtime 记录中投影。下图描述单个 Task 的状态和当前范围门禁，独立 Task 可以同时处于不同任务状态。
 
 ```text
 building_incomplete → task_review_pending
@@ -13,7 +13,7 @@ building_audit_pending → building_audit_gate
 building_audit_gate → runtime_authorized
 ```
 
-状态转移失败时，协调者必须停在当前状态。`CHANGES_REQUIRED` 在第五轮前只能进入 `fix_round_pending`。没有修复报告、测试证据和 Re-review，不能进入 `task_complete`。Final Review 必须登记当前 HEAD 的整体审查证据。整体审查为 `CHANGES_REQUIRED` 时，正式 Building Audit 只能登记为 `CHANGES_REQUIRED` 或 `BLOCKED`，提交用户裁决。整体审查已通过，正式 Building Audit 新发现的实现缺陷才适用下述 auto 正式审计技术返工。Runtime 需要整体审查和正式 Building Audit 均通过。
+状态转移失败时，受影响任务保持当前状态；相互独立的就绪任务仍可推进。`CHANGES_REQUIRED` 在第五轮前只能进入 `fix_round_pending`。没有修复报告、测试证据和 Re-review，不能进入 `task_complete`。Final Review 必须登记当前 HEAD 的整体审查证据。整体审查为 `CHANGES_REQUIRED` 时，正式 Building Audit 只能登记为 `CHANGES_REQUIRED` 或 `BLOCKED`，提交用户裁决。整体审查已通过，正式 Building Audit 新发现的实现缺陷才适用下述 auto 正式审计技术返工。Runtime 需要整体审查和正式 Building Audit 均通过。
 
 任务状态转移还检查证据角色：Implementer 完成报告必须包含 `Status: DONE` 或 `DONE_WITH_CONCERNS`、提交信息和 TDD 证据；Task Review 和 Re-review 必须包含精确的 `Verdict: PASS` 或 `Verdict: CHANGES_REQUIRED`。已绑定的报告不可修改，修复轮次必须创建新的不可变 Fix Report 和 Re-review 报告。
 
@@ -28,6 +28,9 @@ python skills/subagent-driven-development/scripts/sdd-harness.py verify-task-spe
 
 ## Proposal 规格审查
 
+对于新 `path_schema: 2` 计划，先调用 `proposal-flowchart <PLAN>`，由现有结构化表格生成 Build Plan 执行流程图。Harness 校验图与依赖一致后才允许独立规格审查、准备 Git 或初始化。每个建设范围的独立 Proposal Reviewer 可并行派发；最终用户批准覆盖所选执行模式要求的全部范围。
+
+
 ```text
 python <Harness路径> proposal-review <PLAN> [<当前批次 ID>]
 python <Harness路径> proposal-review <PLAN> [<当前批次 ID>] --evidence <review-result.json>
@@ -36,6 +39,24 @@ python <Harness路径> proposal-review <PLAN> [<当前批次 ID>] --evidence <re
 规格生成或实质修订后，调用第一条命令完成结构校验并取得下一步动作。分批计划传当前 `Bxx`，无分批计划省略该参数。Harness 返回 `dispatch_proposal_reviewer` 时，协调 Agent 本轮就按返回的提示词与推理强度派发独立 Reviewer 并等待结果。结果 JSON 含 `review_key`、实际 Reviewer 标识 `reviewer`、`verdict`、`blockers` 和 `questions`，用第二条命令登记。两组列表均为空时裁决为 `PASS`，否则为 `CHANGES_REQUIRED`。
 
 `revise_proposal` 表示继续修订或向用户澄清。只有 `present_spec_gate` 才向用户申请批准。回执保存在功能单元的 `.tmp/sdd/proposal-reviews/<计划名>/`，绑定 Build Plan、当前范围和所含 Task MD。已审规格填写批准状态、批准人、批准时间和执行模式后仍可沿用规格审查回执。规格实质变更后须重新审查。首次 `prepare-git`、`init` 和后续 `proposal-rebind` 均核验当前版本的审查通过回执和用户批准来源。auto 的正常批次交接核对原全范围批准；科学规格修改须取得新用户批准。
+
+## 并行 Building
+
+新 schema 2 的 Task 在当前获批范围内通过以下机器入口推进；已初始化的历史串行任务可沿用旧状态。每个命令中的 STATE 是同一 Proposal 已绑定的 `state.json`。
+
+| 命令 | 职责 |
+|---|---|
+| `building-ready STATE` | 返回当前 Task 状态、依赖、可调用动作、分派信息和本轮 evidence_dir |
+| `building-dispatch STATE TASK --evidence REQUEST` | 按批准 AC、明确写入文件、分派 ID 与计划 Agent 建立独立登记工作树 |
+| `building-bind-agent STATE ASSIGNMENT --evidence RECEIPT` | 将平台实际派发的 Agent 身份绑定到先前分派 |
+| `building-collect STATE ASSIGNMENT --evidence REPORT` | 核对分派身份、工作树、Spec、BASE..HEAD、AC、写入范围和 RED/GREEN 测试回执 |
+| `building-abandon STATE ASSIGNMENT --evidence RECEIPT` | 核实已停止或失败的实现 Agent，保全原工作树及证据，解除该分派的活动占用并按绑定关系重派 |
+| `building-assignment-review STATE ASSIGNMENT --evidence REVIEW` | 对对应分支差异独立审查 |
+| `building-integrate STATE TASK` | 集成已审分派提交，返回当前 Task 集成提交；无法完整安全集成时保留原主工作树 |
+| `building-task-review STATE TASK --evidence REVIEW` | 核对完整 AC、集成测试和独立 Task 审查，登记完成或返工 |
+| `building-reopen STATE --evidence REVIEW_RECEIPT` | 整体 Review 发现实现缺陷时，按当前已审 HEAD 和受影响 Task 明确登记一次整体返工，再从登记分派开始修复 |
+
+根据 `building-ready` 的逐任务动作持续派发就绪任务。其中同一 Task 的独立分派可以并行，但有重叠写入范围的实现须按依赖顺序。派发结果指示该分派所需的工作树及专属证据目录，复审和返工仍绑定实际分派与提交。实现 Agent 不共享可写工作树。完成全部 Task 后衔接现有 Final Review、Building Audit 和 Runtime 合同门禁，不要求额外人工逐 Task 确认。
 
 ## 功能单元 Git 初始化
 
@@ -123,7 +144,7 @@ auto 的技术返工使用 `runtime-return <step_id或node_id> --evidence <返�
 
 若用户决定在 Runtime 启动前返回 Proposal（包括切换执行模式），使用 `building-return --evidence <返工裁决.json>`。裁决写 `route: Proposal`、当前 `build_plan_sha256`、`report_sha256`（已登记正式报告指纹，无报告填 null）、`reason`、`decided_at` 和真实的 `user_message_ref`。返回后须用新用户批准记录重绑规格；历史回执和证据保留。
 
-合同记录 `run_id`、`code_root`、`code_commit`、`build_plan_sha256`、`task_specs`、`inputs`、`nodes` 和 `steps`。节点与步骤的 `needs` 从获批计划转录，步骤还绑定 `node`、`task_id`、`acs`、输入和输出、配置、命令参数数组以及 `resources.timeout_seconds`。当前 CLI 串行执行步骤，同节点内仍按依赖关系选择下一步。
+合同记录 `run_id`、`code_root`、`code_commit`、`build_plan_sha256`、`task_specs`、`inputs`、`nodes` 和 `steps`。节点与步骤的 `needs` 从获批计划转录，步骤还绑定 `node`、`task_id`、`acs`、输入和输出、配置、命令参数数组以及 `resources.timeout_seconds`。新 path_schema: 2 合同必须设置正整数 `max_parallel_steps`；各步骤可用 `resources.mutex` 声明独占的共享资源名称。旧 path_schema: 1 或无路径 schema 合同继续兼容。当前 Runtime 命令按依赖选择可执行步骤；运行已登记的独立步骤时可同时调用多个 `runtime-run`，启动和完成事实登记持有短账本锁，实际计算期间释放锁。 `runtime-status` 返回 `parallel_actions`，使用 `dispatchable_steps` 按资源限制选择可同时启动的步骤，`active_steps` 和 `review_steps` 用于持续等待及独立审查。已批准并发额度之外的启动被拒绝。
 
 步骤使用获批的可执行文件绝对路径和 `executable_sha256`。配置可为空，提供时将路径和 SHA-256 写入 `config`。命令参数用独立的 `{input:输入ID}`、`{output:逻辑路径}`、`{output-dir:results/data}`、`{upstream:步骤ID:逻辑路径}` 等参数引用受绑定文件。需要调用外部或未跟踪的脚本时，显式列入 `code_inputs` 并绑定内容。运行所需的环境变量从 `environment` 声明。为保持代码来源一致，运行工作树中的未跟踪代码文件也须纳入绑定或移出运行工作树。已验证的项目内 Python 环境按下文登记。
 
