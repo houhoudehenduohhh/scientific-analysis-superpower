@@ -4,7 +4,7 @@
 
 根目录的 [SKILL.md](SKILL.md) 是调度入口：它根据现有 Spec、Git 提交、审计报告和用户裁决判断当前阶段，按需读取对应模块。本 README 介绍流程；实际执行以 `SKILL.md`、`references/` 和 `templates/` 为准。
 
-新 Proposal 默认 `auto`，用户可选择 `manual`。Specs 定稿并通过独立规格审查后，一并确认执行模式。auto 一次批准完整计划与任务范围，由 Harness 自动登记通过的独立审计、运行授权和技术返工，持续到 Runtime Finish。manual 按阶段逐一人工裁决。改变已批准方案或超过返工上限时仍需人工介入。切换执行模式须在返回 Proposal 或正常建设批次交接时重新取得用户批准。
+新 Proposal 默认 `auto`，用户可选择 `manual`。Specs 定稿并通过独立规格审查后，一并确认执行模式。auto 一次批准完整计划与任务范围，由 Harness 自动登记通过的独立审计、运行授权和技术返工，持续到 Runtime Finish。manual 按阶段逐一人工裁决。改变已批准方案或超过返工上限时仍需人工介入。切换执行模式须在返回 Proposal 或正常建设批次交接时重新取得用户批准。批准整轮 auto 后，Harness 在已验收的批次间复用原授权，协调 Agent 直接进入下一批 Building。若只想先看到阶段性结果，可在批准时说“Auto 执行到 N01 验收后暂停”，由批准回执记录节点终点。
 
 ## 流程一览
 

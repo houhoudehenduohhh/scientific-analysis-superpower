@@ -84,7 +84,12 @@ python <Harness路径> init <WORKTREE>/.tmp/sdd/<计划名>/state.json --build-p
 
 manual 分批计划的 Spec 批准 JSON 包含 `batch_id`，其 `task_specs` 绑定本批获批任务。auto 初始批准覆盖完整计划和全部定稿 Task MD，Harness 按当前批次派生对应范围。Building Audit 及 Runtime 合同只覆盖当前批次。manual 的后续批次 Task Spec 可先保持草案。
 
-本批节点全部获接受且还有后续批次时，调用 `runtime-next-batch` 归档本批规格和已验收的 Runtime，auto 通过 `proposal-rebind --build-plan <PLAN>`（省略 `--evidence`）换绑原获批规格的下一批；manual 取得下一批的新批准，通过 `proposal-rebind --build-plan <PLAN> --evidence <批准记录.json>` 登记。切换模式需按新模式取得新用户批准回执。新批次使用独立的 Building 证据路径、审计编号、运行合同和 `run_id`。上游交接以原审计和已发布产物的指纹为准。旧批次证据缺失或不符时，恢复原路径上的同版本证据再继续。若确需重做已完成的批次，从受影响批次另建获批周期。当前批次交接只支持向后推进。旧版节点表沿用单次 Building Audit 流程。
+本批节点全部获验收且还有后续批次时，按执行模式交接。
+
+- **auto**：`runtime-accept`、`runtime-status` 或 `status` 提示 `auto_handoff_pending` 或 `next_command: auto-advance` 时，直接调用 `python sdd-harness.py auto-advance <STATE>`。不传外部批准或指定目标。Harness 在同一账本锁内校验原始整轮授权、所有规格审查、已验收节点及上游产物、工作树和下一批 Git 入口基线，按计划顺序归档并绑定下一批。命令返回下一批、任务清单及合法动作，即刻继续 Building。当前 `spec_approval` 是整轮授权在当前批次的投影，回执中的起始批次不限制后续已批准任务。若新一批的任务或数据超出原范围，停下并保留原始校验错误。
+- **恢复**：若中断时仍处于旧 `batch_complete_pending`，或完成归档后旧状态为 `proposal` 且 `status` 提供 `auto-advance`，使用同一命令恢复。已经到达 Building 时按当前合法动作继续。旧命令 `runtime-next-batch` 加 `proposal-rebind --build-plan <PLAN>` 仅供兼容。真正退回 Proposal 的方案修订必须遵守修订审批规则。
+- **manual**：使用 `runtime-next-batch` 归档，取得下一批的独立批准后使用 `proposal-rebind --build-plan <PLAN> --evidence <批准记录.json>`。主动切换模式需要对应的新批准回执。每批独立保存 Building 证据、审计编号、运行合同和运行记录，核对已发布产物和历史审计后才可推进。
+- **指定终点**：分批计划原始 auto 批准回执可登记用户明确要求的 `stop_after_node`（如 `N01`），默认完整交付。范围依次按建设批次及批次内节点表顺序确定，验收终点前的节点和终点自身仍需独立审计。仅允许符合依赖的前缀，同批后续步骤也不得启动。`auto_scope_reached` 表示阶段目标已达，汇报已验收成果和未执行范围，等待用户决定正式提前结案或修订范围。全计划已完成时仍走 Runtime Finish。用户明确要求修订范围时，以终点节点 ID 调用 `runtime-return`。裁决含 `decision_type: user_scope_change`、`route: Proposal`、终点审计的 `audit_id` 和 `scope_hash`、理由、全部保留节点验收后的新用户消息引用和裁决时间。修订范围须重新审查并批准。
 
 ## 正式审计与工作区
 
@@ -131,9 +136,10 @@ manual 分批计划的 Spec 批准 JSON 包含 `batch_id`，其 `task_specs` 绑
 | `runtime-audit <node_id> --evidence <审计登记.json>` | 绑定正式审计报告并按获批模式处理审计门禁。 |
 | `runtime-accept <node_id> --evidence <用户接受.json>` | manual 登记具体报告版本的用户接受。auto 调用 `runtime-accept <node_id>` 由 Harness 派生接受回执，核对并保留 PASS_WITH_NOTES 的全部限制。 |
 | `runtime-return <step_id或node_id> --evidence <返工裁决.json>` | 绑定当前步骤或正式审计的裁决，按受影响范围返工或交回上游。节点尚有未启动步骤且无正式审计时，可用已通过步骤的 `step_run_hash` 和独立用户裁决退回 Proposal。已审查失败的步骤可登记[用户规格变更裁决](#runtime-用户规格变更裁决)。 |
-| `runtime-next-batch` | 核对本批所有里程碑的 Runtime Audit 已获接受，归档当前周期并进入下一批 Proposal。 |
+| `auto-advance` | auto 批次验收后自动归档并绑定下一批，沿用原批准，可恢复旧交接中断。 |
+| `runtime-next-batch` | manual 归档本批并进入下一批 Proposal。保留旧版 auto 分步交接兼容入口。 |
 | `building-return --evidence <返工裁决.json>` | Runtime 尚未开始时，经用户裁决将当前 Building 或 Building Audit 退回 Proposal；auto 亦可按下文正式审计技术返工接口返回 Building。 |
-| `proposal-rebind --build-plan <修订的 Build Plan 路径> --evidence <新Spec批准.json>` | 返回 Proposal 后登记新用户批准。auto 正常批次交接使用原计划路径，省略证据参数，派生下一批建设范围的规格绑定。 |
+| `proposal-rebind --build-plan <修订的 Build Plan 路径> --evidence <新Spec批准.json>` | 新规格或 manual 换绑。既有 auto 两步交接可兼容省略回执，优先使用 `auto-advance`。 |
 | `runtime-finish --artifact <交付说明.md>` | 复核所有节点的接受、证据和结果指纹，登记交付说明。 |
 
 协调者负责从对话取得真实的用户批准和必要裁决、派发独立 Agent 并记录身份。Harness 校验提交给它的版本、范围、字段和证据；聊天用户与子 Agent 身份由调用方提供。auto 不需要在中途伪造用户消息；Harness 根据已绑定的原始 Proposal 授权生成裁决，记录 `decision_source: proposal_authorization`、本次机器裁决身份及授权来源。

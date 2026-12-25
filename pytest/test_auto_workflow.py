@@ -12,7 +12,7 @@ def ledger(case):
     return json.loads(case.state.read_text(encoding="utf-8"))
 
 
-def approve_auto(case):
+def approve_auto(case, *, stop_after_node=None):
     replace(case.plan, "## 批准", "## 批准\n- execution_mode: auto")
     replace(case.tasks["T02"], "approval_status: pending", "approval_status: approved")
     git(case.root, "add", "specs")
@@ -26,6 +26,8 @@ def approve_auto(case):
 
     receipt = case.approval("B01", "T01", "T02", message_ref="user-approved-complete-proposal")
     value = json.loads(receipt.read_text(encoding="utf-8"))
+    if stop_after_node is not None:
+        value["stop_after_node"] = stop_after_node
     case.file(receipt, {**value, "execution_mode": "auto"})
     case.cli("init", "--build-plan", case.plan, "--evidence", receipt, spec_review_fixture=False)
     return receipt
@@ -77,6 +79,7 @@ def test_auto_build_runtime_audit_and_next_node(tmp_path):
     case.audit_scope("N02")
     case.cli("runtime-accept", "N02")
     case.cli("runtime-next-batch")
+    assert ledger(case)["status"] == "auto_handoff_pending"
     assert "rebind_authorized_node" in ledger(case)["next_allowed_actions"]
 
     # A changed later Task MD must require fresh user approval.
@@ -119,7 +122,9 @@ def test_manual_to_auto_requires_fresh_approval_at_batch_handoff(tmp_path):
     case.authorize_steps("R02")
     case.run_and_review("R02")
     case.accept_scope("N02", case.audit_scope("N02"))
+    case.cli("auto-advance", denied="no authorized automatic handoff")
     case.cli("runtime-next-batch")
+    case.cli("auto-advance", denied="no authorized automatic handoff")
 
     replace(case.plan, "## 批准", "## 批准\n- execution_mode: auto")
     replace(case.tasks["T02"], "approval_status: pending", "approval_status: approved")
@@ -182,7 +187,12 @@ def test_auto_technical_return_to_building_and_scope_change_gate(tmp_path):
     case.audit_scope("N02")
     case.cli("runtime-accept", "N02")
     case.cli("runtime-next-batch")
-    case.cli("proposal-rebind", "--build-plan", case.plan, spec_review_fixture=False)
+    # Simulate a pre-upgrade ledger archived between the old pair of commands.
+    archived = ledger(case)
+    archived.update(status="proposal", phase="proposal", next_allowed_actions=["rebind_authorized_node"])
+    case.file(case.state, archived)
+    assert json.loads(case.cli("status").stdout)["next_command"] == "auto-advance"
+    case.cli("auto-advance")
     assert ledger(case)["spec_approval"]["batch_id"] == "B02"
     assert json.loads(original.read_text(encoding="utf-8"))["user_message_ref"] == "user-approved-complete-proposal"
 
@@ -220,7 +230,7 @@ def test_auto_formal_runtime_audit_repair(tmp_path):
     execute(case, "R02")
     case.audit_scope("N02")
     case.cli("runtime-accept", "N02")
-    assert ledger(case)["status"] == "batch_complete_pending"
+    assert ledger(case)["status"] == "auto_handoff_pending"
 
 
 def test_auto_formal_building_audit_implementation_repair(tmp_path):
@@ -273,3 +283,115 @@ def test_auto_failed_overall_review_requires_user_decision(tmp_path):
     before = case.state.read_bytes()
     case.cli("building-return", "--evidence", evidence, denied="Overall Review PASS")
     assert case.state.read_bytes() == before
+
+def reach_auto_handoff(case, *, stop_after_node=None):
+    approve_auto(case, stop_after_node=stop_after_node)
+    begin_runtime(case, "B01", "T01")
+    for step, node in (("R01", "N01"), ("R02", "N02")):
+        execute(case, step)
+        case.audit_scope(node)
+        result = case.cli("runtime-accept", node)
+    return result
+
+
+def test_auto_advance_is_atomic_and_preserves_full_authority(tmp_path):
+    case = BatchedScenario(tmp_path)
+    result = reach_auto_handoff(case)
+    before = ledger(case)
+    assert before["status"] == "auto_handoff_pending"
+    assert result["next_command"] == "auto-advance"
+    assert before["next_allowed_actions"] == ["auto_advance"]
+    assert json.loads(case.cli("status").stdout)["next_command"] == "auto-advance"
+    case.cli("allowed", "auto_advance")
+    assert case.cli("runtime-status")["next_command"] == "auto-advance"
+    assert json.loads((case.state.parent / "analysis-state.json").read_bytes())["requires_new_approval"] is False
+    case.cli("auto-advance", "--evidence", case.plan, denied="takes no")
+    case.cli("proposal-rebind", "--build-plan", case.plan, denied="archived Runtime cycle",
+             spec_review_fixture=False)
+    assert ledger(case) == before
+    before_bytes = case.state.read_bytes()
+    task = case.tasks["T02"]
+    content = task.read_bytes()
+    task.write_bytes(content + b"\nChanged approved science.\n")
+    case.cli("auto-advance", denied="auto Proposal authorization")
+    assert case.state.read_bytes() == before_bytes
+    task.write_bytes(content)
+    # Simulate a lost coordinator after N02. Every CLI call starts a fresh process.
+    outcome = json.loads(case.cli("auto-advance").stdout)
+    state = ledger(case)
+    assert outcome["status"] == "building_incomplete" and outcome["next_batch"] == "B02"
+    assert outcome["decision_source"] == "proposal_authorization"
+    assert state["proposal_authorization"] == before["proposal_authorization"]
+    assert state["spec_approval"]["task_specs"].keys() == {"T02"}
+    assert "next_command" not in json.loads((case.state.parent / "analysis-state.json").read_bytes())
+    assert "next_command" not in json.loads((case.state.parent / "building/manifest.json").read_bytes())
+    assert "next_command" not in json.loads((case.state.parent / "runtime/manifest.json").read_bytes())
+    assert state["spec_approval"]["user_message_ref"] == "user-approved-complete-proposal"
+    assert len(state["runtime_history"]) == len(state["building_history"]) == 1
+    assert "runtime" not in state and not state["tasks"]
+    assert state["runtime_history"][0]["audits"]["N02"]["acceptance"] == before["runtime"]["audits"]["N02"]["acceptance"]
+    case.cli("auto-advance", denied="automatic handoff")
+    assert ledger(case) == state
+    begin_runtime(case, "B02", "T02")
+    execute(case, "R03")
+    case.audit_scope("N03")
+    case.cli("runtime-accept", "N03")
+    assert ledger(case)["status"] == "runtime_finish_pending"
+
+
+def test_auto_stop_at_first_node_blocks_other_steps_and_batches(tmp_path):
+    case = BatchedScenario(tmp_path)
+    approve_auto(case, stop_after_node="N01")
+    begin_runtime(case, "B01", "T01")
+    assert case.cli("runtime-authorize")["authorized_steps"] == ["R01"]
+    execute(case, "R01")
+    case.audit_scope("N01")
+    case.cli("runtime-accept", "N01")
+    state = ledger(case)
+    assert state["status"] == "auto_scope_reached"
+    assert state["next_allowed_actions"] == ["wait_for_user_decision"]
+    assert not case.cli("runtime-status")["parallel_actions"]["dispatchable_steps"]
+    case.cli("runtime-run", "R02", "--actor", "worker", denied="stop_after_node")
+    case.cli("runtime-next-batch", denied="stop_after_node")
+    case.cli("auto-advance", denied="stop_after_node")
+    assert ledger(case) == state
+
+    # The accepted stopping point can anchor a new user decision to revise Specs.
+    from test_build_batches import now
+    audit = state["runtime"]["audits"]["N01"]
+    decision = {"decision_type": "user_scope_change", "route": "Proposal",
+                "reason": "Revise the approved execution boundary", "audit_id": audit["audit_id"],
+                "scope_hash": audit["scope_hash"], "user_message_ref": "separate-revision-request",
+                "decided_at": now()}
+    case.cli("runtime-return", "N01", "--evidence",
+             case.attachment("stale-change", {**decision, "scope_hash": "0" * 64}), denied="audit scope mismatch")
+    case.cli("runtime-return", "N01", "--evidence",
+             case.attachment("auto-change", {"decision_source": "proposal_authorization",
+                                             "route": "Proposal", "reason": "Auto-expand scope"}),
+             denied="automatic Runtime return")
+    assert ledger(case) == state
+    case.cli("runtime-return", "N01", "--evidence", case.attachment("change", decision))
+    returned = ledger(case)
+    assert returned["status"] == "proposal" and "next_command" not in returned
+    assert returned["runtime_history"][-1]["audits"]["N01"] == audit
+    case.cli("auto-advance", denied="automatic handoff")
+
+
+def test_auto_stop_at_batch_boundary_never_rebinds(tmp_path):
+    case = BatchedScenario(tmp_path)
+    reach_auto_handoff(case, stop_after_node="N02")
+    before = ledger(case)
+    assert before["status"] == "auto_scope_reached"
+    case.cli("runtime-next-batch", denied="stop_after_node")
+    case.cli("auto-advance", denied="stop_after_node")
+    case.cli("proposal-rebind", "--build-plan", case.plan, denied="archived Runtime cycle",
+             spec_review_fixture=False)
+    assert ledger(case) == before
+
+
+def test_auto_stop_requires_a_known_node(tmp_path):
+    import pytest
+    case = BatchedScenario(tmp_path)
+    with pytest.raises(AssertionError, match="stop_after_node"):
+        approve_auto(case, stop_after_node="N99")
+    assert not case.state.exists()

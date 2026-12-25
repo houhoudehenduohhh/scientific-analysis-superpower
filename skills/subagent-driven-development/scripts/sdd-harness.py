@@ -41,6 +41,8 @@ NEXT = {
  "milestone_audit_pending":["dispatch_milestone_audit"], "milestone_audit_gate":["wait_for_user_decision"],
  "runtime_finish_pending":["dispatch_runtime_finish"],
  "batch_complete_pending":["advance_next_batch"],
+ "auto_handoff_pending":["auto_advance"],
+ "auto_scope_reached":["wait_for_user_decision"],
  "user_decision_pending":["wait_for_user_decision"],
  "runtime_authorization_pending":["record_runtime_authorization"],
  "runtime_finished":[]}
@@ -49,19 +51,19 @@ PHASE_STATUSES = {
  "building":{"building_incomplete","task_review_pending","fix_round_pending","re_review_pending","task_complete","final_review_pending","user_decision_pending"},
  "building_audit":{"building_audit_pending","building_audit_gate"},
  "runtime":{"runtime_authorization_pending","runtime_authorized","runtime_step_pending","runtime_step_review_pending","runtime_fix_pending"},
- "runtime_audit":{"milestone_audit_pending","milestone_audit_gate","batch_complete_pending"},
+ "runtime_audit":{"milestone_audit_pending","milestone_audit_gate","batch_complete_pending","auto_handoff_pending","auto_scope_reached"},
  "runtime_finish":{"runtime_finish_pending","runtime_finished"}}
 ACTION_TARGETS = {
  "resume_or_redispatch_proposer":{"building_incomplete"}, "resume_or_redispatch_implementer":{"building_incomplete"},
  "dispatch_task_reviewer":{"task_review_pending"}, "dispatch_fix_agent":{"fix_round_pending"}, "dispatch_reviewer":{"re_review_pending"},
  "dispatch_next_task":{"task_review_pending"}, "dispatch_final_review":{"final_review_pending"}, "create_building_audit":{"building_audit_pending"},
- "wait_for_user_decision":{"building_audit_gate","milestone_audit_gate","user_decision_pending"},
+ "wait_for_user_decision":{"auto_scope_reached","building_audit_gate","milestone_audit_gate","user_decision_pending"},
  "record_runtime_authorization":{"runtime_authorized"},
  "execute_runtime_step":{"runtime_step_pending"}, "wait_runtime_step":{"runtime_step_pending","runtime_step_review_pending","runtime_fix_pending","milestone_audit_pending","milestone_audit_gate"}, "dispatch_runtime_step_reviewer":{"runtime_step_review_pending"},
  "retry_runtime_step":{"runtime_step_pending"}, "return_building":{"building_incomplete"}, "return_proposal":{"proposal"},
- "dispatch_milestone_audit":{"milestone_audit_pending"}, "advance_next_batch":{"proposal"},
+ "dispatch_milestone_audit":{"milestone_audit_pending"}, "advance_next_batch":{"proposal"}, "auto_advance":{"building_incomplete"},
  "dispatch_runtime_finish":{"runtime_finish_pending"}, "reuse_building_review":{"building_audit_pending"},
- "repair_building_audit":{"building_incomplete"}, "register_building_gate":{"building_audit_gate"}, "initialize_runtime":{"runtime_authorization_pending"}, "accept_runtime_audit":{"runtime_step_pending","runtime_finish_pending","batch_complete_pending"},
+ "repair_building_audit":{"building_incomplete"}, "register_building_gate":{"building_audit_gate"}, "initialize_runtime":{"runtime_authorization_pending"}, "accept_runtime_audit":{"runtime_step_pending","runtime_finish_pending","batch_complete_pending","auto_handoff_pending","auto_scope_reached"},
  "rebind_authorized_node":{"building_incomplete"}, "rebind_combined_proposal":{"building_incomplete"}, "return_runtime":{"runtime_step_pending","runtime_authorization_pending"}}
 
 BUILDING_RETURN_STATES = PHASE_STATUSES["building"] | PHASE_STATUSES["building_audit"]
@@ -84,6 +86,8 @@ def runtime_actions(data, status):
     from runtime_harness import parallel_actions, proposal_return_steps
 
     actions = list(NEXT[status])
+    if status in {"auto_handoff_pending", "auto_scope_reached"}:
+        return actions
     if "return_proposal" not in actions and proposal_return_steps(data):
         actions.append("return_proposal")
     # Old projection fixtures and historical records may omit the full contract.
@@ -177,6 +181,10 @@ def controller_actions(state, status):
             actions = [*actions, "reuse_building_review"]
     if not sdd_auto.is_auto(state):
         return actions
+    if status == "batch_complete_pending" and data:
+        return ["auto_advance"]
+    if status == "auto_handoff_pending" and not data:
+        return ["auto_advance", "rebind_authorized_node"] if authorized_handoff(state) else ["wait_for_user_decision"]
     if status == "building_audit_gate":
         reports = state.get("evidence", {}).get("building_audit", [])
         if reports:
@@ -226,13 +234,36 @@ def controller_actions(state, status):
                 runtime.automatic_return_available(state, data)):
             return ["return_building", *progress]
         return progress or ["wait_for_user_decision"]
-    elif status == "proposal":
-        prior = state.get("runtime_history", [])
-        history = state.get("building_history", [])
-        if prior and prior[-1].get("batch_completed_at") and not (
-                history and history[-1].get("proposal_return")):
-            return ["rebind_authorized_node"]
+    elif status == "proposal" and authorized_handoff(state):
+        return ["auto_advance", "rebind_authorized_node"]
     return actions
+
+
+def authorized_handoff(state):
+    """Recognize an interrupted automatic transfer, never a scientific return."""
+    import sdd_auto
+
+    if not sdd_auto.is_auto(state):
+        return False
+    if state.get("runtime"):
+        import runtime_harness
+        return (state["status"] in {"auto_handoff_pending", "batch_complete_pending"}
+                and runtime_harness.project(state["runtime"]) in {"auto_handoff_pending", "batch_complete_pending"})
+    runs = state.get("runtime_history", [])
+    history = state.get("building_history", [])
+    return bool(state["status"] in {"proposal", "auto_handoff_pending"}
+                and runs and runs[-1].get("batch_completed_at")
+                and runs[-1].get("return_stage") == "Proposal"
+                and history and not history[-1].get("proposal_return")
+                and history[-1]["run_id"] == runs[-1]["contract"]["run_id"])
+
+
+def handoff_hint(state):
+    if not authorized_handoff(state):
+        return {}
+    run = state.get("runtime") or state["runtime_history"][-1]
+    return {"next_command": "auto-advance", "decision_source": "proposal_authorization",
+            "next_batch": run["next_batch"], "requires_new_approval": False}
 
 
 def read(path):
@@ -445,7 +476,8 @@ def validate_evidence(state):
         building_return = status in BUILDING_RETURN_STATES - {"user_decision_pending"} and actions == NEXT[status][:-1]
         runtime_return = state.get("runtime") and actions == runtime_actions(state["runtime"], status)
         projected = controller_actions(state, status)
-        projected_actions = actions == projected
+        projected_actions = actions == projected or (
+            status == "batch_complete_pending" and actions == ["advance_next_batch"] and authorized_handoff(state))
         legacy_runtime_projection = (state.get("runtime") and isinstance(actions, list)
                                      and set(actions) <= set(projected))
         if not (building_return or runtime_return or projected_actions or legacy_runtime_projection):
@@ -473,6 +505,9 @@ def sync_manifests(root, state):
         prior = state["runtime_history"][-1]
         if "batch_completed_at" in prior:
             view["next_batch"] = prior["next_batch"]
+    view.update(handoff_hint(state))
+    if approval.get("stop_after_node"):
+        view["stop_after_node"] = approval["stop_after_node"]
     if "git" in state:
         view["git"] = state["git"]
     write(root/"analysis-state.json", {"phase":phase,"status":status,**view,"building_manifest":"building/manifest.json","runtime_manifest":"runtime/manifest.json","next_allowed_actions":state.get("next_allowed_actions", NEXT.get(status, []))})
@@ -480,6 +515,10 @@ def sync_manifests(root, state):
     if state.get("building_history") and not state.get("tasks"):
         bp = {"final_review": "pending", "building_audit": "blocked"}
     bp.update({"phase":"building","status":status if phase in {"proposal", "building", "building_audit"} else bp.get("status","building_audit_gate"),**view,"runtime_manifest":"runtime/manifest.json","tasks":state.get("tasks",bp.get("tasks",{})),"evidence":state.get("evidence",bp.get("evidence",{})),"user_acceptance":state.get("user_acceptance",bp.get("user_acceptance"))})
+    transfer_fields = ("next_command", "decision_source", "next_batch", "requires_new_approval", "stop_after_node")
+    for field in transfer_fields:
+        if field not in view:
+            bp.pop(field, None)
     if "building_runtime_contract" in state:
         bp["runtime_contract"] = state["building_runtime_contract"]
     else:
@@ -499,6 +538,9 @@ def sync_manifests(root, state):
     if state.get("runtime_history") and "runtime" not in state:
         rp = {"authorized_nodes": [], "steps": {}, "milestone_audit": "blocked"}
     rp.update({"phase":"runtime","status":status if phase in {"runtime", "runtime_audit", "runtime_finish"} else "blocked",**view,"building_manifest":"building/manifest.json","evidence":state.get("evidence",rp.get("evidence",{})),"user_acceptance":state.get("user_acceptance",rp.get("user_acceptance"))})
+    for field in transfer_fields:
+        if field not in view:
+            rp.pop(field, None)
     if "runtime" in state:
         import runtime_harness
         rp.update(state["runtime"])
@@ -527,7 +569,7 @@ def main():
     # Accept the documented command-first form as well as the historical
     # STATE COMMAND form used by existing SDD workspaces.
     commands={"init", "status", "transition", "allowed", "verify", "verify-report", "verify-task-spec", "verify-build-plan", "register-task", "gate", "revise-building-audit", "building-return", "reuse-building-review", "proposal-rebind",
-              "prepare-git", "resolve-workspace", "python-environment-fingerprint", "proposal-review", "proposal-flowchart"} | runtime_harness.COMMANDS | sdd_build_parallel.COMMANDS
+              "auto-advance", "prepare-git", "resolve-workspace", "python-environment-fingerprint", "proposal-review", "proposal-flowchart"} | runtime_harness.COMMANDS | sdd_build_parallel.COMMANDS
     if len(sys.argv) > 2 and sys.argv[1] in commands:
         sys.argv[1], sys.argv[2] = sys.argv[2], sys.argv[1]
     ap = argparse.ArgumentParser()
@@ -986,6 +1028,7 @@ def approved_build_plan(plan_path, approval_path, *, completed=()):
                             f"Spec approval requires eligible {layout.get('scope_key', 'batch_id')} {scope}")
         return unit, plan, sdd_auto.scoped_approval(approval, layout, scope, scoped_tasks), receipt, authorization
 
+    runtime.require("stop_after_node" not in approval, "stop_after_node requires auto execution mode")
     scope = None
     if layout is None:
         runtime.require(not completed and "batch_id" not in approval,
@@ -1289,7 +1332,8 @@ def rebind_proposal(args, state, state_path):
     prior_runs = state.get("runtime_history", [])
     history = state.get("building_history", [])
     building_return = history[-1].get("proposal_return") if history else None
-    runtime.require(state["status"] == "proposal" and (building_return or
+    runtime.require(not state.get("runtime"), "proposal-rebind requires an archived Runtime cycle")
+    runtime.require(state["status"] in {"proposal", "auto_handoff_pending"} and (building_return or
                     (prior_runs and prior_runs[-1]["return_stage"] == "Proposal")),
                     "proposal-rebind requires a current Building or Runtime return to Proposal")
     runtime.require(args.build_plan, "proposal-rebind requires --build-plan")
@@ -1364,6 +1408,48 @@ def rebind_proposal(args, state, state_path):
     else:
         state.pop("proposal_authorization", None)
     state["next_allowed_actions"] = controller_actions(state, state["status"])
+
+
+def auto_advance(args, state, path):
+    """Check the original approval and bind the next scope in one ledger write."""
+    import runtime_harness as runtime
+
+    runtime.require(not any(value for key, value in vars(args).items() if key not in {"action", "state", "worktree"}),
+                    "auto-advance takes no scope, evidence or overrides")
+    runtime.require(state["status"] != "auto_scope_reached", "approved stop_after_node reached")
+    runtime.require(authorized_handoff(state), "no authorized automatic handoff is ready")
+    if state.get("runtime"):
+        validate_evidence(state)
+
+        def archive(event):
+            data = state["runtime"]
+            runtime.require(event == "runtime-next-batch" and data.get("batch_completed_at"),
+                            "automatic handoff requires a completed batch")
+            archive_building_cycle(path.parent, state, data["contract"]["run_id"], to_proposal=True)
+            state.setdefault("runtime_history", []).append(state.pop("runtime"))
+            state.update(status="auto_handoff_pending", phase="runtime_audit")
+
+        transfer = argparse.Namespace(**vars(args))
+        transfer.action = "runtime-next-batch"
+        runtime.dispatch(transfer, state, archive, verify_report_layout, state_path=path)
+    prior = state["runtime_history"][-1]
+    bind = argparse.Namespace(**vars(args))
+    bind.build_plan = state["refs"]["build_plan"]["path"]
+    rebind_proposal(bind, state, path)
+    runtime.require(runtime.execution_scope_id(state["spec_approval"]) == prior["next_batch"],
+                    "automatic handoff differs from the approved next batch")
+    validate_evidence(state)
+    details = {"action": "auto-advance", "from_batch": runtime.execution_scope_id(prior),
+               "next_batch": prior["next_batch"], "decision_source": "proposal_authorization",
+               "user_message_ref": state["spec_approval"]["user_message_ref"],
+               "completed_run": prior["contract"]["run_id"],
+               "to": state["status"], "timestamp": runtime.now()}
+    write(path, state)
+    sync_manifests(path.parent, state)
+    with (path.parent / "events.jsonl").open("a", encoding="utf-8") as events:
+        events.write(json.dumps(details) + "\n")
+    return {**details, "status": state["status"], "next_allowed_actions": state["next_allowed_actions"],
+            "task_ids": sorted(state["spec_approval"]["task_specs"])}
 
 
 def reuse_building_review(args, state, path, worktree):
@@ -1543,10 +1629,20 @@ def _main(args, path, *, run_unlocked=None):
         return
     current = state["status"]
     root=path.parent
-    if current == "proposal" and (state.get("runtime_history") or state.get("building_history")):
+    if args.action == "auto-advance":
+        try:
+            result = auto_advance(args, state, path)
+        except SystemExit as exc:
+            raise SystemExit(f"auto-advance blocked: {exc}") from None
+        except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"invalid automatic handoff evidence or workspace: {exc}") from None
+        print(json.dumps(result, ensure_ascii=True))
+        return
+    if (current == "proposal" or (current == "auto_handoff_pending" and not state.get("runtime"))) and (
+            state.get("runtime_history") or state.get("building_history")):
         if args.action == "status":
             state["next_allowed_actions"] = controller_actions(state, current)
-            print(json.dumps(state, ensure_ascii=True, indent=2))
+            print(json.dumps({**state, **handoff_hint(state)}, ensure_ascii=True, indent=2))
             return
         if args.action == "allowed" and (args.allowed_action or args.value) == "rebind_combined_proposal":
             if "rebind_combined_proposal" not in controller_actions(state, current):
@@ -1556,6 +1652,11 @@ def _main(args, path, *, run_unlocked=None):
                               "draft_plan": proof["draft_plan"]["path"],
                               "approval_receipt": proof["approval_receipt"]["path"]}, ensure_ascii=False))
             return
+        if args.action == "allowed" and (args.allowed_action or args.value) == "auto_advance":
+            if not authorized_handoff(state):
+                raise SystemExit("action not allowed: auto_advance")
+            print(json.dumps({"allowed": True, "action": "auto_advance", **handoff_hint(state)}))
+            return
         if args.action == "allowed" and (args.allowed_action or args.value) == "rebind_authorized_node":
             if "rebind_authorized_node" not in controller_actions(state, current):
                 raise SystemExit("action not allowed: rebind_authorized_node")
@@ -1564,6 +1665,8 @@ def _main(args, path, *, run_unlocked=None):
             print(json.dumps({"allowed": True, "action": "rebind_authorized_node", "state": current}))
             return
         if args.action != "proposal-rebind":
+            if authorized_handoff(state):
+                raise SystemExit("authorized automatic handoff: use auto-advance without new approval evidence")
             raise SystemExit("Runtime return to Proposal requires proposal-rebind with fresh Spec approval")
     if args.action == "proposal-rebind":
         try:
@@ -1646,6 +1749,9 @@ def _main(args, path, *, run_unlocked=None):
                 archive_building_cycle(root, state, data["contract"]["run_id"],
                                        to_proposal=data["return_stage"] == "Proposal")
                 state.setdefault("runtime_history", []).append(state.pop("runtime"))
+                if data.get("batch_completed_at") and data.get("execution_mode") == "auto":
+                    target = "auto_handoff_pending"
+                    state.update(status=target, phase=_phase(target))
             state["next_allowed_actions"] = controller_actions(state, target)
             write(path, state)
             sync_manifests(root, state)
@@ -1657,10 +1763,14 @@ def _main(args, path, *, run_unlocked=None):
                                               run_unlocked=run_unlocked)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             raise SystemExit("invalid Runtime evidence or workspace: " + str(exc)) from None
+        if authorized_handoff(state):
+            result.update(handoff_hint(state), status=state["status"])
+        elif args.action == "runtime-accept" and state.get("proposal_authorization"):
+            result.update(status=state["status"], next_allowed_actions=state["next_allowed_actions"])
         print(json.dumps(result, ensure_ascii=True))
         return
     if args.action == "status":
-        print(json.dumps(state, ensure_ascii=False, indent=2)); return
+        print(json.dumps({**state, **handoff_hint(state)}, ensure_ascii=False, indent=2)); return
     if state.get("runtime") and args.action not in {"allowed"}:
         raise SystemExit("Runtime state transitions require scoped Runtime commands")
     if args.action == "verify":
