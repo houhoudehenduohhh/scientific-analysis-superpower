@@ -29,7 +29,12 @@ and reconcile every dispatched subagent with the pending evidence.
   not an exit from the conversation. Check the bound Proposal authorization,
   then continue the root routing through Runtime Audit, approved repairs,
   remaining nodes and Runtime Finish. Normal exit requires `runtime_finished`.
-  Preserve this obligation across all stage handoffs.
+  Preserve this obligation across all stage handoffs. If status gives
+  `next_command: auto-advance`, invoke it on the bound ledger immediately, then
+  dispatch the next ready Building work. The current scoped Task list and
+  an accepted milestone do not end the full Proposal authorization. Respect
+  `auto_scope_reached` and user pauses. On a block, report the precise failed
+  check or platform permission request; never invent a missing Spec approval.
 - Earlier exit is reserved for an explicit user pause, a decision requiring
   the user, an unresolved substantive defect at the existing repair cap,
   or a concrete blocker that cannot be recovered within the approved scope. Identify the incomplete state,

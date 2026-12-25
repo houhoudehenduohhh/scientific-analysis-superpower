@@ -1756,6 +1756,10 @@ class Runtime:
         if structured:
             self.state["runtime"]["published"] = {}
         self.state["runtime"].update(scope)
+        if sdd_auto.is_auto(self.state) and "stop_after_node" in self.state["spec_approval"]:
+            limit = approved_node_limit(self.state)
+            if limit:
+                self.state["runtime"].update(limit)
         self.save("runtime-init")
         return {"status": "runtime_authorization_pending", "run_id": contract["run_id"],
                 "contract_sha256": contract_ref["sha256"], "building_audit_id": audit_id}
@@ -1769,7 +1773,8 @@ class Runtime:
             require(not args.value and not args.artifact,
                     "automatic runtime-authorize takes no scope or artifact")
             steps = [step for step in self.data["step_order"]
-                     if self.steps[step]["node"] not in self.data["audits"]
+                     if self.steps[step]["node"] in permitted_nodes(self.data)
+                     and self.steps[step]["node"] not in self.data["audits"]
                      and not permission_is_current(step_permission(self.data, step), self.data["reopen"].get(step))]
             if not steps:
                 return {"authorized_steps": sorted({step for entry in self.data["authorizations"]
@@ -1801,6 +1806,8 @@ class Runtime:
                     "Runtime authorization user message already recorded")
         scope = names(approval.get("steps"), "authorized steps", nonempty=True)
         require(set(scope) <= self.steps.keys(), "unknown step in Runtime authorization")
+        require(all(self.steps[step]["node"] in permitted_nodes(self.data) for step in scope),
+                "Runtime authorization exceeds stop_after_node")
         if automatic:
             receipt = self.persist_automatic_decision(approval)
         self.data["authorizations"].append({"approval": approval, "receipt": receipt, "recorded_at": now()})
@@ -1941,6 +1948,7 @@ class Runtime:
     def run(self, args):
         name = args.value
         step = self.checked_step(name)
+        require(step["node"] in permitted_nodes(self.data), "Runtime step exceeds stop_after_node")
         actor = text(args.actor, "executor --actor")
         require(name not in active_steps(self.data),
                 "previous Runtime attempt still running or interrupted without disposition")
@@ -2912,8 +2920,22 @@ class Runtime:
             require(decided_at > timestamp(facts["finished_at"]), "return decision must follow the current attempt")
         else:
             audit = self.data["audits"].get(name)
-            require(audit and (recover_loss or resolving_hold or not audit.get("acceptance")),
-                    "return requires a current unaccepted Runtime Audit")
+            if project(self.data) == "auto_scope_reached":
+                require(not automatic and not recover_loss and route == "Proposal"
+                        and decision.get("decision_type") == "user_scope_change"
+                        and name == self.data["stop_after_node"],
+                        "changing stop_after_node requires a separate user scope decision at the accepted boundary")
+                used = runtime_message_refs(self.data)
+                for prior in self.state.get("runtime_history", []):
+                    used.update(runtime_message_refs(prior))
+                require(user_message not in used, "Runtime return decision message already used")
+                for node in permitted_nodes(self.data):
+                    self.accepted_node(node)
+                    require(decided_at > timestamp(self.data["audits"][node]["acceptance"]["accepted_at"]),
+                            "scope change must follow acceptance of every retained node")
+            else:
+                require(audit and (recover_loss or resolving_hold or not audit.get("acceptance")),
+                        "return requires a current unaccepted Runtime Audit")
             require(audit["audit_id"] == decision.get("audit_id") and audit["scope_hash"] == decision.get("scope_hash"),
                     "return decision audit scope mismatch")
             require(audit["route"] in {None, route, "Decision"} or route == "Decision" or resolving_hold,
@@ -3000,6 +3022,13 @@ def dispatch(args, state, save, verify_report_layout, *, state_path=None, run_un
     try:
         if args.action != "runtime-status" and sdd_auto.is_auto(state):
             sdd_auto.require_authorization(state)
+        if runtime.data and sdd_auto.is_auto(state):
+            expected = approved_node_limit(state)
+            require({key: runtime.data[key] for key in ("stop_after_node", "authorized_nodes")
+                     if key in runtime.data} == expected, "Runtime stop_after_node differs from approved scope")
+            if project(runtime.data) == "auto_scope_reached":
+                require(args.action in {"runtime-status", "runtime-scope", "runtime-close-scope", "runtime-return"},
+                        "approved stop_after_node reached; further execution requires a user decision")
         if args.action != "runtime-status":
             runtime.verify_completed_batches()
         if runtime.data and runtime.data.get("early_finish"):
@@ -3061,6 +3090,22 @@ def proposal_return_steps(data):
             and runs and effective_review(runs[-1]).get("verdict") == "PASS"}
 
 
+def approved_node_limit(state):
+    import sdd_auto
+    from sdd_layout import batch_plan
+
+    approval = state["spec_approval"]
+    if "stop_after_node" not in approval:
+        return {}
+    content = Path(state["refs"]["build_plan"]["path"]).read_text(encoding="utf-8")
+    allowed = sdd_auto.authorized_nodes(batch_plan(content), approval, execution_scope_id(approval))
+    return {"stop_after_node": approval["stop_after_node"], "authorized_nodes": allowed} if allowed else {}
+
+
+def permitted_nodes(data):
+    return data.get("authorized_nodes", data["node_order"])
+
+
 def delivery_nodes(data):
     cancelled = set(data.get("early_finish", {}).get("cancelled_nodes", []))
     return [node for node in data["node_order"] if node not in cancelled]
@@ -3087,7 +3132,8 @@ def parallel_actions(data):
     if not (pending or held or closed) and runtime_capacity_available(data):
         for name in data["step_order"]:
             step = steps[name]
-            if (name in passed or name in active or name in reviews or step["node"] in data["audits"]
+            if (step["node"] not in permitted_nodes(data) or name in passed or name in active
+                    or name in reviews or step["node"] in data["audits"]
                     or not permission_is_current(step_permission(data, name), data["reopen"].get(name))
                     or not set(step["needs"]).intersection(steps) <= passed
                     or not set(nodes[step["node"]]["needs"]).intersection(nodes) <= accepted
@@ -3099,7 +3145,7 @@ def parallel_actions(data):
                   and effective_review(attempts[name][-1]).get("route") == "Runtime"):
                 retries.append(name)
     cancelled = set(data.get("early_finish", {}).get("decision", {}).get("cancelled_steps", []))
-    ready_nodes = [name for name in delivery_nodes(data) if name not in data["audits"]
+    ready_nodes = [name for name in delivery_nodes(data) if name in permitted_nodes(data) and name not in data["audits"]
                    and all(step in passed or step in cancelled for step, spec in steps.items() if spec["node"] == name)]
     order = data["step_order"]
     limit = data["contract"].get("max_parallel_steps")
@@ -3131,9 +3177,15 @@ def project(data):
                 "Decision": "user_decision_pending"}[data["return_stage"]]
     audits = data["audits"]
     nodes = delivery_nodes(data)
+    if (data.get("stop_after_node") and not data.get("early_finish")
+            and (data.get("next_batch") or set(nodes) - set(permitted_nodes(data)))
+            and all(audits.get(node, {}).get("acceptance") for node in permitted_nodes(data))):
+        return "auto_scope_reached"
     if all(audits.get(node, {}).get("acceptance") for node in nodes):
         if data.get("early_finish"):
             return "runtime_finish_pending"
+        if data.get("next_batch") and data.get("execution_mode") == "auto":
+            return "auto_handoff_pending"
         return "batch_complete_pending" if data.get("next_batch") else "runtime_finish_pending"
     if any(name != "final_chain" and not audit.get("acceptance") for name, audit in audits.items()):
         return "milestone_audit_gate"

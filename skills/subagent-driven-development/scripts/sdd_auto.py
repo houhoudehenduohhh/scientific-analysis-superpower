@@ -34,7 +34,34 @@ def scope_tasks(layout, tasks, completed):
     return scope, {key: tasks[key] for key in sorted(layout["batches"][scope]["tasks"])}
 
 
+def authorized_nodes(layout, approval, scope):
+    """A user stop applies to the approved order, including siblings in the same batch."""
+    if "stop_after_node" not in approval:
+        return None
+    stop = approval["stop_after_node"]
+    runtime.require(layout and isinstance(stop, str) and stop in layout["nodes"],
+                    "stop_after_node must name an approved acceptance node")
+    nodes = layout["nodes"]
+    batches = list(layout["batches"])
+    boundary = nodes[stop]["batch"]
+    runtime.require(scope in batches and batches.index(scope) <= batches.index(boundary),
+                    "next batch exceeds approved stop_after_node")
+    if scope != boundary:
+        return None
+    ordered = [node for node in nodes if nodes[node]["batch"] == scope]
+    allowed = ordered[:ordered.index(stop) + 1]
+    future = set(ordered) - set(allowed)
+    future_steps = {step for node in future for step in nodes[node]["steps"]}
+    for node in allowed:
+        runtime.require(not (nodes[node]["needs"] & future) and all(
+            not (layout["steps"][step]["needs"] & (future | future_steps))
+            for step in nodes[node]["steps"]),
+            "stop_after_node cannot exclude a prerequisite of an approved step")
+    return allowed
+
+
 def scoped_approval(approval, layout, scope, tasks):
+    authorized_nodes(layout, approval, scope)
     result = {key: value for key, value in approval.items() if key not in {"node_id", "batch_id"}}
     result.update(task_specs={key: approval["task_specs"][key] for key in tasks},
                   decision_source="proposal_authorization")
@@ -67,6 +94,12 @@ def validate_full_approval(unit, plan, content, tasks, layout, approval, receipt
     runtime.verify_file(receipt)
     unit_git.inside(receipt["path"], unit, "Proposal authorization receipt", unit_paths=True)
     unit_git.reject_hardlink(receipt["path"])
+
+    if "stop_after_node" in approval:
+        stop = approval["stop_after_node"]
+        runtime.require(layout and isinstance(stop, str) and stop in layout["nodes"],
+                        "stop_after_node must name an approved acceptance node")
+        authorized_nodes(layout, approval, layout["nodes"][stop]["batch"])
 
     scopes = list(layout["batches"]) if layout else [None]
     reviews = []

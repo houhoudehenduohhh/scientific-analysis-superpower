@@ -65,7 +65,7 @@ assert no_unreviewed_upstream_output_is_used
 
 需要回到 Building 时，通过 `runtime-return` 登记返工裁决。auto 在获批范围内用独立审查证明技术返工，按 Harness 自动执行接口登记；manual 取得用户新裁决。Harness 归档前一周期的步骤、审计和 Building 任务证据，新周期重走任务审查和 Building gate。用原获批规格重新注册任务，经新版本审查及按对应执行模式登记的接受和运行授权后再执行。auto 对同一执行范围的跨阶段自动返工累计最多五轮，重开周期不重置该上限。
 
-当前节点符合本轮 Specs 已约定的实验决策条件时继续后续运行，条件要求用户决定或必须改变科学方案时返回 Proposal。当前批次节点均获接受且还有后续批次时，按 [建设批次交接](sdd-harness.md#建设批次) 保存原审计和已发布结果。auto 按已批准的前置条件和决定规则执行下一批次、换绑原计划及对应范围，manual 再定稿并单独批准下一批次。完整计划的节点均获接受后进入 Runtime Finish。
+当前节点符合本轮 Specs 已约定的实验决策条件时继续后续运行，条件要求用户决定或必须改变科学方案时返回 Proposal。当前批次节点均获接受且还有后续批次时，按 [建设批次交接](sdd-harness.md#建设批次) 保存原审计和已发布结果。auto 收到 `next_command: auto-advance` 后直接调用 `auto-advance <STATE>`，根据返回范围继续派发 Building。相同批准内的进展用简短消息报告；当前批次的 Task 清单不代表 Proposal 的全部授权范围。`auto_scope_reached` 表示已达用户指定终点，汇报结果及未启动步骤后暂停。manual 再定稿并单独批准下一批次。完整计划的节点均获接受后进入 Runtime Finish。
 
 同一节点内已有步骤通过独立审查，但仍有步骤未启动时，用户可以明确要求退回 Proposal。此时用通过步骤的 `step_run_hash` 登记裁决。任何 Runtime 尝试仍在运行，或已有正式节点审计待裁决时，先按相应流程处理。
 

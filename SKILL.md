@@ -39,11 +39,18 @@ Task Review 返回 `CHANGES_REQUIRED` 或存在 Critical/Important finding 时�
 | 已有独立步骤审查通过的成果，用户决定取消尚未启动的范围 | **Runtime 提前结案** → [裁决与验收](references/runtime-stage.md#提前结案) | 登记 `runtime-close-scope`，对保留节点做独立审计并按执行模式完成验收，然后交付并关闭本轮账本。 |
 | 当前节点步骤均通过，尚无该节点正式审计 | **节点 Runtime Audit** → [审查规则](references/runtime-audit.md)、[独立 Reviewer](templates/runtime-auditor-prompt.md) 与 [报告模板](templates/runtime-audit-report.md) | 整体初审、最多一次允许范围内集中修复及复审后形成绑定节点 `run_hash` 的正式报告，在对话展示主要结果、结论及限制；按执行模式登记验收或返工。 |
 | 当前节点正式审计已生成但尚未接受 | **节点审计门禁** → [Runtime Audit](references/runtime-audit.md) | auto 在授权内登记通过或技术返工，manual 等用户裁决。依赖节点只在本节点验收后解锁。 |
-| 当前建设批次的节点均获接受，计划还有后续批次 | **下一建设批次** → [批次交接](references/sdd-harness.md#建设批次) | 归档本批已验收证据。auto 由原批准规格换绑下一批，manual 进入下一批 Proposal 和 Spec Gate。 |
+| 当前建设批次的节点均获接受，计划还有后续批次 | **下一建设批次** → [批次交接](references/sdd-harness.md#建设批次) | 先检查用户暂停指令、批准终点及返工裁决。auto 仅在 Harness 明示 `next_command: auto-advance` 时立即交接并继续 Building；manual 按批次取得新批准。 |
 | 当前 Runtime 合同已登记，目标步骤属于该合同、依赖已满足，但尚未获运行授权 | **运行授权登记** → [Harness](references/sdd-harness.md#runtime-命令) | auto 由 Harness 登记授权，manual 等待用户批准。 |
 | 全部计划节点已获接受，结果仍对应各节点的受审版本 | **Runtime Finish** → [交付规则](references/runtime-finish.md) 与 [交付模板](templates/runtime-finish-report.md) | 只整理已审结果、复现信息与解释限制；交付后完成本轮 Proposal。 |
 
 SDD 在当前建设范围内的任务全部完成后执行整体 Review。初审及最多一次自动修复、复审属于 Building Audit 形成前的内部证据，不设正式 `audit_id`。含任务验收索引的正式报告写入获批功能单元根目录的 `audits/building/` 并登记后，manual 停在审计报告等待裁决，auto 按已批准范围进入后续阶段。已有正式 Building Audit 后的修复仍须遵守整体修复上限和返回路由。Runtime 尚未开始且需修订规格时，经用户裁决使用 [Harness](references/sdd-harness.md#runtime-命令)的 `building-return`，归档后回 Proposal 再重绑。会话中断时依据 SDD 账本恢复未完成的审查，不重做已完成任务。
+
+## Auto 持续推进与恢复
+
+- 先读绑定账本的 `status`。按 `next_allowed_actions` 主动执行、等待、回收、复核并重查状态。节点通过后继续本轮授权内的下一步。阶段进度仅用简短消息汇报。用户指定暂停、触达批准终点或确有阻断时才结束当前轮。
+- 遇到 `next_command: auto-advance` 时立即执行 `python sdd-harness.py auto-advance <STATE>`，由 Harness 沿用原 Proposal 批准并进入下一批 Building。绑定成功立即查询 Building 的合法动作并派发就绪任务。新会话、压缩恢复和旧版已归档交接均先读 `status`；有自动交接命令就继续，无需用户重述批准消息。
+- 批准范围以原回执绑定的完整计划、Task MD 和用户指定终点为准。当前 `spec_approval` 只列本批任务。Auto 默认到 Runtime Finish；用户明确指定的 `stop_after_node` 达到后停止，不自行扩大范围。
+- 阻断时列出执行命令、实际错误、受影响对象和已完成证据。分别说明是规格实质变化、技术故障还是平台另需操作权限。只有授权范围变化或缺少必要用户裁决时申请相应决定。无法取得命令退出记录时说明未能核实原因，禁止推断用户只批准了首批。
 
 ## 执行模式与门禁
 
