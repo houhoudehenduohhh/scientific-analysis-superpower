@@ -43,7 +43,8 @@ def plan_root(plan_path, *, required=True):
 def git(root, *args, check=True, input_text=None):
     env = {key: value for key, value in os.environ.items() if key.upper() not in GIT_LOCAL_ENV}
     result = subprocess.run(["git", "-C", str(root), *args], env=env, capture_output=True, input=input_text,
-                            encoding="utf-8", errors="surrogateescape")
+                            encoding="utf-8", errors="surrogateescape",
+                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     if check and result.returncode:
         raise ValueError(f"Git failed at {root}: {result.stderr.strip() or ' '.join(args)}")
     return result
