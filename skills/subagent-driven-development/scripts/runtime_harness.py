@@ -715,7 +715,8 @@ def execute_step(command, root, timeout, environment, secrets, stdout, stderr):
         stdout = stderr = subprocess.DEVNULL
     try:
         process = subprocess.run(command, cwd=root, timeout=timeout, env={**environment, **secrets},
-                                 stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, shell=False, check=False)
+                                 stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, shell=False, check=False,
+                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         return process.returncode, None
     except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         error = type(exc).__name__
@@ -997,7 +998,8 @@ def verify_completed_code(binding, root, commit):
 
     env = {key: value for key, value in os.environ.items() if key.upper() not in GIT_LOCAL_ENV}
     blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", entry[1]],
-                          capture_output=True, env=env)
+                          capture_output=True, env=env,
+                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     # A Windows checkout may record CRLF bytes for an LF Git blob.
     content = blob.stdout
     crlf = content.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")

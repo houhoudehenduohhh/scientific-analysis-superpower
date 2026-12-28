@@ -1829,7 +1829,8 @@ def _main(args, path, *, run_unlocked=None):
         def run_check(script, arguments, cwd):
             body=(script).read_text(encoding="utf-8")
             rel=[os.path.relpath(str(Path(x)), str(cwd)) if i < len(arguments)-1 and Path(x).is_absolute() and str(Path(x)).startswith(str(Path(cwd))) else str(x) for i,x in enumerate(arguments)]
-            subprocess.run(["bash", "-c", body, "sdd-check", *rel], cwd=str(cwd), check=True)
+            subprocess.run(["bash", "-c", body, "sdd-check", *rel], cwd=str(cwd), check=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         run_check(scripts/"check-building-gate", [str(workspace), parts[1]], workspace)
         run_check(scripts/"check-fix-loop", [parts[0], parts[2], parts[3]], workspace)
         print("gate passed"); return
